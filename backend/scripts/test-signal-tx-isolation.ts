@@ -1,26 +1,43 @@
 /**
- * Regression guard for the patched Baileys signal-key transaction store.
+ * Guard for two properties of Baileys that this app depends on and does not own:
  *
- * patches/@whiskeysockets+baileys+7.0.0-rc14.patch hoists the transaction
- * AsyncLocalStorage in lib/Utils/auth-utils.js to module scope, because rc14
- * creates one per makeWASocket() and never disables it — every socket and every
- * reconnect leaks another live instance, and under Node's legacy async-context
- * propagation each one tags every pending async resource. Upstream PR #2666 /
- * #2722 fix it the same way; neither had landed when rc14 shipped.
+ *  1. No AsyncLocalStorage per socket. On Node 20 an instance that has run once
+ *     stays registered for the life of the process and tags every later async
+ *     resource, so one per makeWASocket() leaks on every connect *and* every
+ *     reconnect. 7.0.0-rc14 did that; we carried a patch until upstream shipped
+ *     the same fix, which 7.3.1 has.
+ *  2. Stores stay isolated. The fix is one shared AsyncLocalStorage, which is
+ *     only safe because its value is a Map keyed by store. Without the key, store
+ *     B running inside store A's transaction sees A's context and commits B's
+ *     Signal keys into A's backing store. With one paired user that never
+ *     happens; with several it is a silent cross-account key write.
  *
- * Sharing one ALS across stores is only safe because the value is a Map keyed by
- * a per-store Symbol. Assertion 2 is the whole reason that keying exists: with a
- * naively hoisted ALS, store B running inside store A's transaction sees A's
- * ambient context and commits B's writes into A's backing store. With one paired
- * user that never happens; with several it is a silent cross-account key write.
- *
- * Run after any Baileys version bump — if the patch stops applying or upstream
- * refactors this file, this is what tells you.
+ * It runs against whatever is in node_modules, in `npm run verify` and again in
+ * the Dockerfile. If a Baileys bump fails it, do not ship that version.
  *
  *   npx tsx scripts/test-signal-tx-isolation.ts
  */
 import assert from 'node:assert/strict';
-import { addTransactionCapability } from '@whiskeysockets/baileys/lib/Utils/auth-utils.js';
+import asyncHooks from 'node:async_hooks';
+import { syncBuiltinESMExports } from 'node:module';
+
+// Counts every AsyncLocalStorage constructed from here on, by any package. Has
+// to be in place before Baileys loads, hence the dynamic imports below.
+let constructed = 0;
+class CountingStorage<T> extends asyncHooks.AsyncLocalStorage<T> {
+  constructor(...args: ConstructorParameters<typeof asyncHooks.AsyncLocalStorage<T>>) {
+    super(...args);
+    constructed++;
+  }
+}
+// defineProperty, not assignment: newer Node versions expose it as a getter.
+Object.defineProperty(asyncHooks, 'AsyncLocalStorage', { value: CountingStorage });
+syncBuiltinESMExports();
+
+const { initAuthCreds, makeWASocket } = await import('@whiskeysockets/baileys');
+const { addTransactionCapability } = await import(
+  '@whiskeysockets/baileys/lib/Utils/auth-utils.js'
+);
 
 type Bucket = Record<string, Record<string, unknown>>;
 
@@ -54,82 +71,117 @@ const memoryStore = (): any => {
   };
 };
 
+const newStore = () => {
+  const backing = memoryStore();
+  return { backing, keys: addTransactionCapability(backing, silent(), opts) };
+};
+type Keys = ReturnType<typeof newStore>['keys'];
+
 const key = (id: number) => ({ '1': { keyId: id } });
 const TYPE = 'app-state-sync-key';
+const stored = async (backing: any) => (await backing.get(TYPE, ['1']))['1'];
+
+// Both ways into a transaction. Baileys' Signal code uses transactWith; the rest
+// of it still uses the older transaction().
+const entries: Record<string, (k: Keys, work: () => Promise<unknown>) => Promise<unknown>> = {
+  transaction: (k, work) => k.transaction(work, TYPE),
+  transactWith: (k, work) => k.transactWith({ records: [{ type: TYPE, id: '1' }] }, work),
+};
+
 let passed = 0;
-
-async function main(): Promise<void> {
-  // 1 — a committed transaction reaches the backing store at all
-  {
-    const backing = memoryStore();
-    const s = addTransactionCapability(backing, silent(), opts);
-    await s.transaction(async () => { await s.set({ [TYPE]: key(1) } as never); }, TYPE);
-    assert.deepEqual((await backing.get(TYPE, ['1']))['1'], { keyId: 1 });
-    passed++;
+const check = async (name: string, fn: () => Promise<void>): Promise<void> => {
+  try {
+    await fn();
+  } catch (err) {
+    console.error(`signal-tx-isolation FAILED: ${name} (after ${passed} passed)`);
+    console.error(err);
+    process.exit(1);
   }
+  passed++;
+};
 
-  // 2 — THE ONE THAT MATTERS. Two stores = two users' sockets. B nested inside
-  // A's transaction must not write into A.
-  {
-    const A = memoryStore();
-    const B = memoryStore();
-    const a = addTransactionCapability(A, silent(), opts);
-    const b = addTransactionCapability(B, silent(), opts);
-    await a.transaction(async () => {
-      await a.set({ [TYPE]: key(1) } as never);
-      await b.transaction(async () => {
-        assert.equal(a.isInTransaction(), true, 'a should still be in its transaction');
-        assert.equal(b.isInTransaction(), true, 'b should see its own transaction');
-        await b.set({ [TYPE]: key(2) } as never);
-      }, TYPE);
-    }, TYPE);
-    assert.deepEqual((await A.get(TYPE, ['1']))['1'], { keyId: 1 }, "A must NOT receive B's write");
-    assert.deepEqual((await B.get(TYPE, ['1']))['1'], { keyId: 2 }, 'B must keep its own write');
-    passed++;
-  }
+for (const [entry, run] of Object.entries(entries)) {
+  await check(`${entry}: a commit reaches the backing store`, async () => {
+    const s = newStore();
+    await run(s.keys, async () => { await s.keys.set({ [TYPE]: key(1) } as never); });
+    assert.deepEqual(await stored(s.backing), { keyId: 1 });
+  });
 
-  // 3 — a nested transaction on the SAME store reuses the context, so a read
-  // inside it sees writes buffered but not yet committed
-  {
-    const s = addTransactionCapability(memoryStore(), silent(), opts);
-    await s.transaction(async () => {
-      assert.equal(s.isInTransaction(), true);
-      await s.set({ [TYPE]: key(7) } as never);
-      const buffered = await s.transaction(async () => s.get(TYPE, ['1']), TYPE);
-      assert.deepEqual(buffered['1'], { keyId: 7 }, 'should read its own buffered write');
-    }, TYPE);
-    assert.equal(s.isInTransaction(), false, 'transaction must not leak past its scope');
-    passed++;
-  }
+  // THE ONE THAT MATTERS. Two stores = two users' sockets. The trip back into A
+  // from inside B has to land in A's transaction, not B's and not a new one.
+  await check(`${entry}: nested stores do not write into each other`, async () => {
+    const a = newStore();
+    const b = newStore();
+    await run(a.keys, async () => {
+      await a.keys.set({ [TYPE]: key(1) } as never);
+      await run(b.keys, async () => {
+        assert.equal(a.keys.isInTransaction(), true, 'a should still be in its transaction');
+        assert.equal(b.keys.isInTransaction(), true, 'b should see its own transaction');
+        assert.deepEqual(await b.keys.get(TYPE, ['1']), {}, "b must not read a's buffered write");
+        await b.keys.set({ [TYPE]: key(2) } as never);
+        await run(a.keys, async () => {
+          assert.deepEqual((await a.keys.get(TYPE, ['1']))['1'], { keyId: 1 }, 'a must read its own');
+        });
+      });
+      assert.deepEqual(await stored(b.backing), { keyId: 2 }, 'b commits when b ends');
+      assert.equal(await stored(a.backing), undefined, 'a has not committed yet');
+    });
+    assert.deepEqual(await stored(a.backing), { keyId: 1 }, "a must NOT receive b's write");
+    assert.deepEqual(await stored(b.backing), { keyId: 2 }, 'b must keep its own write');
+  });
 
-  // 4 — no ambient transaction outside a run scope, and crucially not one
-  // inherited from some other store that happens to be mid-transaction
-  {
-    const s = addTransactionCapability(memoryStore(), silent(), opts);
-    assert.equal(s.isInTransaction(), false);
-    const other = addTransactionCapability(memoryStore(), silent(), opts);
-    await other.transaction(async () => {
-      assert.equal(s.isInTransaction(), false, 'a bystander store must see no transaction');
-    }, TYPE);
-    passed++;
-  }
+  await check(`${entry}: nesting on one store reads its own buffered write`, async () => {
+    const s = newStore();
+    await run(s.keys, async () => {
+      await s.keys.set({ [TYPE]: key(7) } as never);
+      await run(s.keys, async () => {
+        assert.deepEqual((await s.keys.get(TYPE, ['1']))['1'], { keyId: 7 });
+      });
+    });
+    assert.equal(s.keys.isInTransaction(), false, 'a transaction must not outlive its scope');
+  });
 
-  // 5 — many stores stay independent. If the patch regressed to a per-store ALS
-  // this still passes, so it is a sanity check rather than a leak assertion:
-  // the leak itself is only observable as heap growth over time.
-  {
-    const stores = Array.from({ length: 200 }, () =>
-      addTransactionCapability(memoryStore(), silent(), opts),
-    );
-    for (const s of stores) assert.equal(s.isInTransaction(), false);
-    passed++;
-  }
-
-  console.log(`signal-tx-isolation: ${passed}/5 assertions passed`);
+  await check(`${entry}: a bystander store sees no transaction`, async () => {
+    const s = newStore();
+    const other = newStore();
+    await run(other.keys, async () => {
+      assert.equal(s.keys.isInTransaction(), false);
+      await s.keys.set({ [TYPE]: key(3) } as never);
+      assert.deepEqual(await stored(s.backing), { keyId: 3 }, 'its write must go straight through');
+    });
+    assert.equal(await stored(other.backing), undefined);
+  });
 }
 
-main().catch((err) => {
-  console.error(`signal-tx-isolation FAILED after ${passed} assertion(s)`);
-  console.error(err);
-  process.exit(1);
+// Real sockets, because the leak could come back anywhere in Baileys and not
+// only in the file that had it. The URL is a closed local port: nothing leaves
+// this machine, and each socket goes through connect, close and end().
+await check('sockets do not each construct an AsyncLocalStorage', async () => {
+  const openAndClose = async (): Promise<void> => {
+    const sock = makeWASocket({
+      auth: { creds: initAuthCreds(), keys: memoryStore() },
+      logger: silent(),
+      waWebSocketUrl: 'ws://127.0.0.1:9',
+    });
+    const closed = new Promise<void>((resolve) => {
+      sock.ev.on('connection.update', (u) => { if (u.connection === 'close') resolve(); });
+    });
+    await sock.authState.keys.transaction(async () => {
+      await sock.authState.keys.set({ [TYPE]: key(1) } as never);
+    }, TYPE);
+    await closed;
+    await sock.end(undefined);
+  };
+
+  // The first socket may set up module-level state lazily; that is not growth.
+  await openAndClose();
+  const before = constructed;
+  // Zero would mean the counter no longer sees Baileys and proves nothing.
+  assert.ok(before > 0, 'no AsyncLocalStorage seen at all: this check has gone blind');
+  for (let i = 0; i < 10; i++) await openAndClose();
+  assert.equal(constructed - before, 0, '10 more sockets must construct 0 more instances');
 });
+
+console.log(`signal-tx-isolation: ${passed} checks passed`);
+// A socket's own timers may still be pending; none of them matter here.
+process.exit(0);

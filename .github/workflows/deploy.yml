@@ -11,6 +11,11 @@ on:
       - '**.md'
       - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      skip_whatsapp_check:
+        description: "Deploy even if the running app can't be asked how many WhatsApp sessions are connected (use when it is down)"
+        type: boolean
+        default: false
 
 # Never let two deploys interleave: they'd fight over the same image tag and the
 # same container. Queue instead of cancelling — a half-finished deploy is worse
@@ -42,14 +47,14 @@ jobs:
 
       # Before anything is built or shipped. The suites cover the paths that
       # delete production data (retention sweep, last-superuser guard) and the
-      # Baileys patch that keeps sessions isolated — a widened delete predicate
+      # Baileys guarantee that keeps sessions isolated — a widened delete predicate
       # would otherwise compile, deploy and destroy data before anyone thought
       # to run them by hand. There are no backups; this is the only gate.
       #
       # No services needed: each script points DATABASE_PATH at its own
       # throwaway SQLite file under backend/data, migrates it, and removes it on
-      # the way out. `npm ci` runs patch-package via postinstall, which is what
-      # test-signal-tx-isolation.ts asserts against.
+      # the way out. test-signal-tx-isolation.ts checks the Baileys that `npm ci`
+      # just installed, and opens its sockets against a closed local port.
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -107,6 +112,16 @@ jobs:
           EOF
           chmod 600 ~/.ssh/config
 
+      - name: Count connected WhatsApp sessions
+        # The health check below holds the new build to this number. Guessing 0
+        # when it can't be read would let a build that lost WhatsApp pass, so stop
+        # here instead, with production untouched. The highest of a few readings,
+        # because a session reconnecting at that moment counts as 0.
+        id: baseline
+        env:
+          SKIP: ${{ inputs.skip_whatsapp_check }}
+        run: bash deploy/count-sessions.sh >> "$GITHUB_OUTPUT"
+
       - name: Rotate previous image on VPS
         # Keep exactly one generation back as a rollback target. Named tags only —
         # no global prune, so other projects on this shared box are untouched.
@@ -135,16 +150,12 @@ jobs:
             docker compose -f docker-compose.prod.yml ps'
 
       - name: Health check
+        # A rollback follows if WhatsApp doesn't come back, not only if the app
+        # doesn't: a session that can't log in on the new build is an outage.
+        env:
+          WA_BEFORE: ${{ steps.baseline.outputs.wa_before }}
         run: |
-          for i in $(seq 1 30); do
-            body="$(curl -fsS --max-time 10 "$HEALTH_URL" 2>/dev/null || true)"
-            case "$body" in
-              *'"status":"ok"'*) echo "healthy after ${i} attempt(s): $body"; exit 0 ;;
-            esac
-            echo "attempt ${i}: not healthy yet"
-            sleep 5
-          done
-          echo "::error::health check never returned ok"
+          if bash deploy/check-health.sh; then exit 0; fi
           ssh vps 'docker compose -f '"$REMOTE_DIR"'/docker-compose.prod.yml logs --tail 80 promitto' || true
           exit 1
 
@@ -154,13 +165,22 @@ jobs:
         # then would *downgrade* a container that is perfectly healthy.
         # Steps after a failure are skipped, so `!= 'skipped'` is the discriminator.
         if: failure() && steps.restart.outcome != 'skipped'
+        env:
+          WA_BEFORE: ${{ steps.baseline.outputs.wa_before }}
         run: |
+          scp deploy/restore-auth.sh "vps:$REMOTE_DIR/restore-auth.sh"
           ssh vps 'set -e
             if docker image inspect promitto:previous >/dev/null 2>&1; then
               cd '"$REMOTE_DIR"'
               docker tag promitto:previous promitto:deploy
+              docker compose -f docker-compose.prod.yml stop
+              # If this fails, stay down: an older image without its creds.json
+              # replaces the login with a new, unpaired one.
+              sh restore-auth.sh backend/data/sessions
               docker compose -f docker-compose.prod.yml up -d
               echo "rolled back to promitto:previous"
             else
               echo "no previous image to roll back to"
             fi' || true
+          echo "--- after the rollback"
+          bash deploy/check-health.sh || true

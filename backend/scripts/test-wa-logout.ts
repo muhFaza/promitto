@@ -1,5 +1,6 @@
 /**
- * Checks that a logout never leaves a WhatsApp socket behind. Uses a throwaway
+ * Checks that a logout never leaves a WhatsApp socket behind, and that a
+ * shutdown never cuts off a credentials write. Uses a throwaway
  * SQLite file and sessions directory, and never touches the network: fetch and
  * https.request are replaced. Usage:
  *   tsx scripts/test-wa-logout.ts
@@ -96,6 +97,23 @@ async function run(): Promise<void> {
     assert.ok(h.abandonedSocks.has(sock), 'its later events must be ignored');
     assert.equal(getConnection(userId)?.status, 'logged_out');
     console.log('PASS (2) a socket whose logout() throws is closed and ignored');
+  }
+
+  // Last: a stopped manager opens nothing more.
+  {
+    const h = sessionManager.ensureHandle(addUser());
+    let finishSave: () => void = () => {};
+    const save = new Promise<void>((resolve) => (finishSave = resolve)).finally(() =>
+      h.credSaves.delete(save),
+    );
+    h.credSaves.add(save);
+    let stopped = false;
+    const stopping = sessionManager.shutdown().then(() => (stopped = true));
+    await sleep(50);
+    assert.equal(stopped, false, 'shutdown must wait for a credentials write');
+    finishSave();
+    await stopping;
+    console.log('PASS (3) shutdown waits for a credentials write in progress');
   }
 }
 
