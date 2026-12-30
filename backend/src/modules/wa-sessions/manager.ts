@@ -18,6 +18,8 @@ import { isUserJid, phoneFromJid } from '../../lib/jid.js';
 import { logger } from '../../lib/logger.js';
 import * as contactsService from '../contacts/service.js';
 import { isContactSyncEnabled } from '../users/service.js';
+import { withoutMessageSecrets } from './auth-keys.js';
+import { closeDetail, isRevoked, isTakenOver, isUnknownConflict } from './close-reason.js';
 import {
   getConnection,
   listRestorable,
@@ -66,9 +68,10 @@ const SESSION_DOWN_WARN_INTERVAL_MS = 15 * 60_000;
 
 // Baileys' file auth state is created by this process well after boot, by which
 // point main.ts's process.umask(0o077) is in force, so every one of those files
-// is 0600 at birth — verified against rc14, which writes them with a plain
-// writeFile and no atomic rename that could bypass the umask. The
-// full-directory sweep only exists to fix files written before that guarantee — and in production one auth dir holds ~10k pre-key files,
+// is 0600 at birth — verified against 7.3.1, which writes a `.tmp` and renames
+// it into place (keeping the previous file as `.bak`), so the umask covers all
+// three. The full-directory sweep only exists to fix files written before that
+// guarantee — and in production one auth dir holds ~10k pre-key files,
 // where the sweep measured 801ms and ~18.5MB of allocation per run at roughly
 // 6 runs/hour. That churn is a prime suspect for the heap-limit aborts, so the
 // sweep now runs at most once per directory per process.
@@ -93,11 +96,11 @@ type WaTimestamp = number | { toString(): string } | null | undefined;
 // The shape shared by `Chat`, `ChatUpdate` and the chats carried on
 // `messaging-history.set`; only the recency and pin fields are of interest.
 //
-// Inbound, `pinned` is always `number | null` in rc14 — a pin timestamp in
+// Inbound, `pinned` is always `number | null` in 7.3.1 — a pin timestamp in
 // seconds, which is what app-state pin actions produce and what the only
 // inbound emit path normalizes to. The `boolean` in the type (and the matching
-// branch in pinToMs) is defensive only: rc14's boolean pin site,
-// Utils/chat-utils.js:491, builds an *outbound* patch and is never emitted back
+// branch in pinToMs) is defensive only: 7.3.1's boolean pin site,
+// Utils/chat-utils.js:542, builds an *outbound* patch and is never emitted back
 // to us. The distinction that actually matters is *present and falsy* (an
 // unpin) versus *absent* (this event says nothing about pinning) — which is why
 // the field is optional and read by key presence, never truthiness.
@@ -109,8 +112,8 @@ type ChatLike = {
   pinned?: number | boolean | null;
   // proto.IConversation's phone-addressed twin of `id`, present on some chats
   // of a LID-migrated account. Unlike `pinned` this is read by truthiness, not
-  // key presence: protobufjs puts the default `null` on the prototype
-  // (WAProto/index.js:24067), and absent, null and empty all mean the same
+  // key presence: protobufjs (the `protococktail` package) puts the default
+  // `null` on the prototype, and absent, null and empty all mean the same
   // thing here — no PN form — so there is nothing for key presence to tell
   // apart.
   pnJid?: string | null;
@@ -205,10 +208,15 @@ type Handle = {
   // different set of pictures.
   avatarCache: Map<string, AvatarCacheEntry>;
   intentionalClose: boolean;
+  // creds.json writes still running. Baileys fires creds.update without waiting,
+  // so a teardown has to wait for these itself: exiting between the two renames
+  // of a save leaves no creds.json, only its .bak.
+  credSaves: Set<Promise<void>>;
 };
 
 type AvatarCacheEntry = { url: string | null; at: number };
 
+const SWEEP_BATCH = 64;
 const CONNECT_SETTLE_TIMEOUT_MS = 15_000;
 const CONTACT_SYNC_DEBOUNCE_MS = 2_000;
 const CONTACT_SYNC_MAX_BUFFER = 200;
@@ -293,6 +301,7 @@ class SessionManager {
       interactionDebounceTimer: null,
       avatarCache: new Map(),
       intentionalClose: false,
+      credSaves: new Set(),
     };
     h.events.setMaxListeners(32);
     this.handles.set(userId, h);
@@ -499,7 +508,7 @@ class SessionManager {
     if (this.stopped || h.intentionalClose) return;
 
     const sock = makeWASocket({
-      auth: state,
+      auth: { creds: state.creds, keys: withoutMessageSecrets(state.keys) },
       logger: baileysLogger,
       browser: ['Promitto', 'Desktop', '1.0'],
       syncFullHistory: false,
@@ -510,12 +519,18 @@ class SessionManager {
     h.sock = sock;
 
     sock.ev.on('creds.update', () => {
+      // A socket that was logged out or replaced can still emit this. Saving then
+      // would put a dead login back, or overwrite the one in use.
+      if (h.abandonedSocks.has(sock) || (h.sock !== null && h.sock !== sock)) return;
       // Must not reject: an unhandled rejection is fatal to the process now,
       // and losing one creds write is far less bad than a restart loop that
       // never gets far enough to write them either.
-      void secureSaveCreds().catch((err: unknown) => {
-        logger.error({ err, userId: h.userId }, 'wa creds save failed');
-      });
+      const save = secureSaveCreds()
+        .catch((err: unknown) => {
+          logger.error({ err, userId: h.userId }, 'wa creds save failed');
+        })
+        .finally(() => h.credSaves.delete(save));
+      h.credSaves.add(save);
     });
 
     // The socket goes in with the update so the handler can tell whether the
@@ -556,7 +571,7 @@ class SessionManager {
         if (!raw || !ms) continue;
         // remoteJidAlt is the PN twin of the *sender*, not of the chat:
         // extractAddressingContext derives it from `participant || from`, and
-        // decode-wa-message.js:180 puts that on the key for any non-group chat
+        // decode-wa-message.js:209 puts that on the key for any non-group chat
         // regardless of direction. On an inbound message the sender is the
         // counterpart, so it is exactly the chat's phone form and the
         // translation is free. On a fromMe message synced from the phone the
@@ -603,7 +618,7 @@ class SessionManager {
 
       // A LID-addressed chat carries no phone form on the event that matters
       // most: the pin sync emits a bare `{ id, pinned, conditional }`
-      // (chat-utils.js:737-744), so a re-pin on a LID-migrated account can
+      // (chat-utils.js:885-893), so a re-pin on a LID-migrated account can
       // only be attributed by asking the mapping store.
       if (isLidUser(jid)) {
         if (ms !== null || pin !== undefined) {
@@ -1140,7 +1155,6 @@ class SessionManager {
       const statusCode =
         err && 'output' in err ? (err as Boom).output?.statusCode : undefined;
       const message = err?.message ?? null;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
       h.sock = null;
 
       // A drop used to log nothing at all, which is why the production incident
@@ -1152,6 +1166,7 @@ class SessionManager {
           userId: h.userId,
           statusCode,
           message,
+          detail: closeDetail(err),
           intentional: h.intentionalClose,
           attempts: h.reconnectAttempts,
         },
@@ -1164,8 +1179,15 @@ class SessionManager {
       // with the same one forever.
       if (statusCode === WA_VERSION_REJECTED) waVersion.reject(version);
 
-      if (isLoggedOut) {
-        void this.wipeAuthState(h.authStatePath);
+      if (isRevoked(err)) {
+        h.abandonedSocks.add(sock);
+        // After any save still running, or the folder moves aside half-written.
+        // Skipped if the user pressed Connect meanwhile: that login is refused
+        // again and ends up back here.
+        void this.settleCredSaves(h).then(() => {
+          if (h.status !== 'logged_out' || h.sock || h.openPromise) return;
+          return this.wipeAuthState(h.authStatePath);
+        });
         h.avatarCache.clear();
         h.latestQr = null;
         this.trySetStatus(h, 'logged_out', {
@@ -1203,12 +1225,25 @@ class SessionManager {
       // number flagged, so stop instead. 'disconnected' is deliberately not
       // supervisor-eligible, in memory or in the DB, so nothing auto-retries —
       // reclaiming the session is an explicit user action.
-      if (statusCode === DisconnectReason.connectionReplaced) {
+      if (isTakenOver(err)) {
         h.latestQr = null;
         h.reconnectAttempts = 0;
         this.trySetStatus(h, 'disconnected', {
           error:
             'Session was replaced by another WhatsApp Web login. Press Connect to reclaim it.',
+        });
+        return;
+      }
+
+      // Could be a takeover or a removed device. 'failed' and not 'disconnected',
+      // so that a restart or a rollback restores it, but at the slowest pace in
+      // case another session is involved. A removed device is refused on the next
+      // login, which settles it.
+      if (isUnknownConflict(err)) {
+        h.reconnectAttempts = 0;
+        h.nextReconcileAt = Date.now() + RECONCILE_MAX_BACKOFF_MS;
+        this.trySetStatus(h, 'failed', {
+          error: 'WhatsApp reported a conflict. Retrying in 15 minutes, or press Connect.',
         });
         return;
       }
@@ -1312,6 +1347,8 @@ class SessionManager {
         try {
           if (opts.logout) {
             await sock.logout();
+            // It resolves before the socket is closed, so later events still come.
+            h.abandonedSocks.add(sock);
           } else {
             await sock.end(undefined);
           }
@@ -1329,6 +1366,8 @@ class SessionManager {
         }
         h.sock = null;
       }
+
+      await this.settleCredSaves(h);
 
       if (opts.logout) {
         await this.wipeAuthState(h.authStatePath);
@@ -1529,7 +1568,12 @@ class SessionManager {
   private async ensureAuthStatePresent(userId: string, context: string): Promise<boolean> {
     const credsPath = path.join(env.SESSIONS_DIR, userId, 'creds.json');
     try {
-      await fs.access(credsPath, fsConstants.R_OK);
+      await fs.access(credsPath, fsConstants.R_OK).catch(async (err: unknown) => {
+        // Baileys replaces creds.json by renaming it to .bak first, so a crash
+        // between the two renames leaves only the .bak, which it reads back.
+        if (errnoCode(err) !== 'ENOENT') throw err;
+        await fs.access(`${credsPath}.bak`, fsConstants.R_OK);
+      });
       return true;
     } catch (err) {
       // Only ENOENT means the credentials are gone. EACCES, EIO, EMFILE and
@@ -1617,7 +1661,14 @@ class SessionManager {
         }
         h.sock = null;
       }
+      await this.settleCredSaves(h);
     }
+  }
+
+  // Closing a socket can trigger one more save, hence the loop. A write that
+  // never returns blocks a disconnect, but not an exit: main.ts bounds that.
+  private async settleCredSaves(h: Handle): Promise<void> {
+    while (h.credSaves.size > 0) await Promise.all(h.credSaves);
   }
 
   private setStatus(
@@ -1712,13 +1763,16 @@ class SessionManager {
     if (sweptAuthDirs.has(key)) return;
     try {
       const entries = await fs.readdir(dir);
-      await Promise.all(
-        entries.map((e) =>
-          fs.chmod(path.join(dir, e), 0o600).catch((err: unknown) => {
-            logger.warn({ err, entry: e }, 'chmod auth state file failed');
-          }),
-        ),
-      );
+      // In batches: the folder holds ~10k files, plus a .bak for each rewritten one.
+      for (let i = 0; i < entries.length; i += SWEEP_BATCH) {
+        await Promise.all(
+          entries.slice(i, i + SWEEP_BATCH).map((e) =>
+            fs.chmod(path.join(dir, e), 0o600).catch((err: unknown) => {
+              logger.warn({ err, entry: e }, 'chmod auth state file failed');
+            }),
+          ),
+        );
+      }
       sweptAuthDirs.add(key);
     } catch (err) {
       // Not marked swept: a transient readdir failure shouldn't permanently
@@ -1858,7 +1912,7 @@ function waTsToMs(ts: WaTimestamp): number | null {
 // Callers must only reach this when the key is actually present as an *own*
 // property — an absent key means the event says nothing about pinning, which is
 // not the same as unpinned. The real inbound shape is `number | null` seconds;
-// the boolean branch is belt-and-braces for a shape rc14 does not currently
+// the boolean branch is belt-and-braces for a shape 7.3.1 does not currently
 // emit inbound (its `!!mod.pin` site builds an outbound patch), and since a
 // boolean carries no timestamp it is stamped with arrival time — which would
 // only affect ordering within the pinned block, never whether a row is pinned.

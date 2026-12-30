@@ -186,7 +186,7 @@ Every push to `main` that touches something other than Markdown runs `.github/wo
 3. streams the new image over SSH (`docker save | gzip | docker load`),
 4. copies `docker-compose.prod.yml` across — deliberately *not* a VPS-side `git pull`, which has silently served a stale ref on this box before,
 5. runs `docker compose up -d`,
-6. polls `/api/health` for up to 150s, and **rolls back to `promitto:previous` if it never goes green**.
+6. polls `/api/health` for about four minutes, and **rolls back to `promitto:previous` unless the app is healthy with as many WhatsApp sessions connected as before**, for 30 seconds in a row.
 
 It does **not** take a backup first. See [Backup & restore](#backup--restore).
 
@@ -199,10 +199,15 @@ Required repo secrets: `VPS_SSH_KEY` (private key with access to `fazadev@<vps>`
 ### Manual rollback
 
 ```bash
+scp -i ssh1.pem deploy/restore-auth.sh fazadev@<vps>:promitto/
 ssh -i ssh1.pem fazadev@<vps> 'cd promitto \
   && docker tag promitto:previous promitto:deploy \
+  && docker compose -f docker-compose.prod.yml stop \
+  && sh restore-auth.sh backend/data/sessions \
   && docker compose -f docker-compose.prod.yml up -d'
 ```
+
+Don't skip `restore-auth.sh` when going back to an image older than Baileys 7.3. Those read only `creds.json`, and if the newer one was killed mid-save the login is in `creds.json.bak`: the old image would start a new, unpaired identity, and only a QR re-pair fixes that.
 
 The entrypoint runs `db:migrate` before the server starts, so pending migrations apply automatically. Migrations must always be backward-safe with the previous code — rolling the image back does **not** roll the schema back, and with no backups there is nothing to restore from. An incompatible migration is unrecoverable, so review schema changes accordingly.
 

@@ -9,10 +9,9 @@ import argon2 from 'argon2';
 // That is not theoretical here. Both password entry points are reachable
 // unauthenticated: POST /api/auth/login (20 burst per IP) and POST
 // /api/invite/:token (10 burst). Bursting either can push the container past
-// its cgroup limit, and a SIGKILL is the one failure this box cannot absorb —
-// useMultiFileAuthState writes creds.json with a plain writeFile and no atomic
-// rename, so a kill mid-write truncates a live WhatsApp pairing, and there are
-// no backups.
+// its cgroup limit, and a SIGKILL is the one failure this box cannot absorb: it
+// drops every WhatsApp socket and any key update not yet on disk, and there are
+// no backups of a pairing.
 //
 // Capping concurrency at 2 bounds peak Argon2 residency at ~128 MiB and leaves
 // the rest of the 384 MiB for the Node baseline, SQLite and the Baileys WASM
