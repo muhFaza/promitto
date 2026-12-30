@@ -25,6 +25,7 @@ import {
   upsertStatus,
 } from './service.js';
 import type { SessionEvent, WaSnapshot, WaStatus } from './types.js';
+import { WaVersionCache, type WaVersion } from './wa-version.js';
 
 // 7 attempts is a 1,2,4,8,16,32,60s ladder ≈ 123s, which also makes the
 // Math.min(60_000, …) cap below reachable — at 5 attempts it topped out at 16s
@@ -232,28 +233,17 @@ const AVATAR_CACHE_MAX = 1_000;
 const AVATAR_TTL_MS = 6 * 60 * 60 * 1_000;
 const AVATAR_MISS_TTL_MS = 10 * 60 * 1_000;
 
-let cachedWaVersion: [number, number, number] | null = null;
-let versionFetchPromise: Promise<[number, number, number] | null> | null = null;
+// The lookup is a plain fetch with no timeout of its own, and openSocket() waits
+// on it: without a ceiling, one that hangs would leave the session "connecting"
+// with nothing to retry it.
+const WA_VERSION_TIMEOUT_MS = 10_000;
+// Not in Baileys' DisconnectReason: WhatsApp refusing the client version.
+const WA_VERSION_REJECTED = 405;
 
-async function getWaVersion(): Promise<[number, number, number] | null> {
-  if (cachedWaVersion) return cachedWaVersion;
-  if (versionFetchPromise) return versionFetchPromise;
-
-  versionFetchPromise = fetchLatestWaWebVersion({})
-    .then((r) => {
-      cachedWaVersion = r.version as [number, number, number];
-      logger.info({ version: cachedWaVersion }, 'fetched latest WA web version');
-      return cachedWaVersion;
-    })
-    .catch((err: unknown) => {
-      logger.warn({ err }, 'fetchLatestWaWebVersion failed — falling back to baileys default');
-      return null;
-    })
-    .finally(() => {
-      versionFetchPromise = null;
-    });
-  return versionFetchPromise;
-}
+const waVersion = new WaVersionCache(
+  () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(WA_VERSION_TIMEOUT_MS) }),
+  logger,
+);
 
 class SessionManager {
   private readonly handles = new Map<string, Handle>();
@@ -502,7 +492,11 @@ class SessionManager {
 
     this.setStatus(h, 'connecting', { error: null });
 
-    const version = await getWaVersion();
+    const version = await waVersion.get();
+    // That can take seconds. If a logout, disconnect or shutdown began
+    // meanwhile, it is waiting on this open, so there must be no socket at all:
+    // logout() on one that is still connecting throws instead of closing it.
+    if (this.stopped || h.intentionalClose) return;
 
     const sock = makeWASocket({
       auth: state,
@@ -527,7 +521,7 @@ class SessionManager {
     // The socket goes in with the update so the handler can tell whether the
     // event came from the socket this handle currently owns.
     sock.ev.on('connection.update', (u) => {
-      this.handleConnectionUpdate(h, sock, u);
+      this.handleConnectionUpdate(h, sock, u, version);
     });
 
     sock.ev.on('contacts.upsert', (cs) => {
@@ -1081,6 +1075,7 @@ class SessionManager {
     h: Handle,
     sock: WASocket,
     u: Partial<ConnectionState>,
+    version: WaVersion | null,
   ): void {
     // Nothing this socket says counts once the handle has moved on. A stale
     // close would null h.sock out from under the *live* socket, a stale open
@@ -1164,6 +1159,10 @@ class SessionManager {
       );
 
       if (h.intentionalClose) return;
+
+      // The retry below then looks the version up again instead of being refused
+      // with the same one forever.
+      if (statusCode === WA_VERSION_REJECTED) waVersion.reject(version);
 
       if (isLoggedOut) {
         void this.wipeAuthState(h.authStatePath);
@@ -1276,9 +1275,10 @@ class SessionManager {
     if (h.disconnectPromise) return h.disconnectPromise;
 
     h.disconnectPromise = (async (): Promise<void> => {
-      // Let an in-flight open finish assigning h.sock before we tear down.
-      // runOpenSocket awaits fetchLatestWaWebVersion() *before* `h.sock = sock`,
-      // so a logout landing in that window would skip the `if (h.sock)` block
+      // Let an in-flight open finish before we tear down: it either assigns
+      // h.sock or sees intentionalClose and gives up. runOpenSocket awaits
+      // waVersion.get() *before* `h.sock = sock`, so a logout that didn't wait
+      // would skip the `if (h.sock)` block
       // entirely — never calling sock.logout(), wiping the auth dir, and then
       // having the resolving handshake write the creds straight back and flip
       // the row to 'connected'. No deadlock: runOpenSocket never awaits us.
@@ -1308,14 +1308,24 @@ class SessionManager {
       this.flushPendingRecency(h);
 
       if (h.sock) {
+        const sock = h.sock;
         try {
           if (opts.logout) {
-            await h.sock.logout();
+            await sock.logout();
           } else {
-            await h.sock.end(undefined);
+            await sock.end(undefined);
           }
         } catch (err) {
           logger.warn({ err, userId }, 'wa disconnect error');
+          // logout() throws before it closes anything when the socket is not
+          // open yet. Left running, that socket would connect later, mark the
+          // session 'connected' again and write its credentials back.
+          h.abandonedSocks.add(sock);
+          try {
+            await sock.end(undefined);
+          } catch (endErr) {
+            logger.warn({ err: endErr, userId }, 'wa socket end() failed after logout error');
+          }
         }
         h.sock = null;
       }
