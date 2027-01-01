@@ -12,20 +12,22 @@ export default {
         ink: {
           DEFAULT: '#1A1A1A',
           soft: '#3D3A36',
-          muted: '#847F74',
+          muted: '#676257',
         },
         rule: {
           DEFAULT: '#D9D2BE',
           strong: '#BFB69D',
+          // Form controls only: 3:1 against paper, so a field reads as a field.
+          field: '#8F8770',
         },
         accent: {
           DEFAULT: '#5C6B3E',
           soft: '#E8EAD8',
-          warm: '#A8583A',
+          warm: '#8F4429',
           'warm-soft': '#F3DFCF',
         },
         amber: {
-          soft: '#C89B3C',
+          soft: '#7D5A10',
           'soft-bg': '#F4E6C2',
         },
       },

@@ -11,8 +11,14 @@ import { logger } from '../lib/logger.js';
 // the human ever opens it.
 const INVITE_PATH = /^(\/api)?\/invite\/[^/?]+/;
 
+// What people type into a search box: names, phone numbers, words from their
+// messages. A log line outlives the retention period they chose for those.
+const SEARCH_TEXT = /([?&](?:q|search)=)[^&#]*/gi;
+
 export function redactUrl(url: string): string {
-  return url.replace(INVITE_PATH, (_m, api: string | undefined) => `${api ?? ''}/invite/<redacted>`);
+  return url
+    .replace(INVITE_PATH, (_m, api: string | undefined) => `${api ?? ''}/invite/<redacted>`)
+    .replace(SEARCH_TEXT, '$1<redacted>');
 }
 
 export function requestLogger(req: Request, res: Response, next: NextFunction): void {

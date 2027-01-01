@@ -8,6 +8,7 @@
 # it, and without creds.json they start a new, unpaired identity.
 set -eu
 cd "$1"
+n=0
 for dir in */; do
   case "$dir" in *.revoked-*) continue ;; esac
   [ -d "$dir" ] || continue
@@ -16,7 +17,7 @@ for dir in */; do
     file="${bak%.bak}"
     if [ ! -s "$file" ]; then
       cp -p "$bak" "$file"
-      echo "restored $file"
+      n=$((n + 1))
     fi
     # Kept for creds.json only. The older version deletes keys without their .bak,
     # and the next upgrade would bring those back from it.
@@ -24,3 +25,5 @@ for dir in */; do
   done
   rm -f "$dir"*.json.tmp
 done
+# A count, not the names: they hold account ids and phone numbers, and deploy.yml prints this in public.
+[ "$n" -eq 0 ] || echo "restored $n file(s) from their .bak"

@@ -158,6 +158,16 @@ export const scheduledMessages = sqliteTable(
     retryCount: integer('retry_count').notNull().default(0),
     isActive: integer('is_active', { mode: 'boolean' }).notNull().default(true),
     pickedAt: integer('picked_at', { mode: 'timestamp_ms' }),
+    // The WhatsApp message id of the latest try at the occurrence that is due, to
+    // find the row when WhatsApp answers. Null when there was no try, or when the
+    // message has changed since. Never read to send: messageIdFor() works it out.
+    waMessageId: text('wa_message_id'),
+    // When a send that failed is tried again. next_run_at keeps the time the
+    // message was due, which is what the 6h limit and the message id go by.
+    retryAt: integer('retry_at', { mode: 'timestamp_ms' }),
+    // When the user last edited, cancelled or restarted it. What was sent before
+    // that is not repeated any more.
+    changedAt: integer('changed_at', { mode: 'timestamp_ms' }),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .notNull()
       .default(sql`(unixepoch() * 1000)`),
@@ -186,10 +196,24 @@ export const sentMessages = sqliteTable(
     sentAt: integer('sent_at', { mode: 'timestamp_ms' })
       .notNull()
       .default(sql`(unixepoch() * 1000)`),
+    // When it was due. sent_at is when this try began.
+    dueAt: integer('due_at', { mode: 'timestamp_ms' }),
+    // What WhatsApp said afterwards. All null on rows from before this existed,
+    // and until an answer arrives, so null means "not confirmed", never "failed".
+    waMessageId: text('wa_message_id'),
+    deliveryStatus: text('delivery_status', {
+      enum: ['accepted', 'delivered', 'rejected'],
+    }),
+    deliveryAt: integer('delivery_at', { mode: 'timestamp_ms' }),
+    // How often it was sent again because its connection closed before WhatsApp
+    // answered, and when last.
+    repeats: integer('repeats'),
+    repeatedAt: integer('repeated_at', { mode: 'timestamp_ms' }),
   },
   (t) => ({
     userSentIdx: index('sent_messages_user_idx').on(t.userId, t.sentAt),
     scheduledIdx: index('sent_messages_scheduled_idx').on(t.scheduledMessageId),
+    waMessageIdx: index('sent_messages_wa_message_idx').on(t.userId, t.waMessageId),
   }),
 );
 

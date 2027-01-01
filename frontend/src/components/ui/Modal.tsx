@@ -1,8 +1,13 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { closeOnBack } from '../../lib/dialog-back';
 
 type Props = {
   open: boolean;
+  /** Also for Escape, Back and a tap outside. May leave it open. */
   onClose: () => void;
+  /** Something is running. It stays open, so that a failure can be shown. */
+  busy?: boolean;
   title: string;
   children: ReactNode;
 };
@@ -10,7 +15,7 @@ type Props = {
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function Modal({ open, onClose, title, children }: Props) {
+export function Modal({ open, onClose, busy = false, title, children }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
 
@@ -22,8 +27,12 @@ export function Modal({ open, onClose, title, children }: Props) {
   // lets the effect key on `open` alone while still calling the current handler.
   const onCloseRef = useRef(onClose);
   useEffect(() => {
-    onCloseRef.current = onClose;
+    onCloseRef.current = () => {
+      if (!busy) onClose();
+    };
   });
+
+  useEffect(() => (open ? closeOnBack(() => onCloseRef.current()) : undefined), [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -72,10 +81,13 @@ export function Modal({ open, onClose, title, children }: Props) {
 
   if (!open) return null;
 
-  return (
+  // Rendered into <body>: an ancestor with a transform (every animate-fadeInUp
+  // section keeps one) becomes the containing block for `fixed` and pushes the
+  // dialog off-screen.
+  return createPortal(
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[1px]"
-      onClick={onClose}
+      onClick={() => onCloseRef.current()}
     >
       <div
         ref={dialogRef}
@@ -83,17 +95,17 @@ export function Modal({ open, onClose, title, children }: Props) {
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className="w-full max-w-md animate-fadeInUp border border-rule bg-paper-raised"
+        className="flex max-h-full w-full max-w-md animate-fadeInUp flex-col border border-rule bg-paper-raised"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="border-b border-rule px-6 py-4">
-          <div className="eyebrow">Promitto</div>
-          <h2 id={titleId} className="mt-1 font-display text-xl italic text-ink">
+        <div className="shrink-0 border-b border-rule px-6 py-4">
+          <h2 id={titleId} className="font-display text-xl italic text-ink">
             {title}
           </h2>
         </div>
-        <div className="p-6">{children}</div>
+        <div className="min-h-0 overflow-y-auto overscroll-contain p-6">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

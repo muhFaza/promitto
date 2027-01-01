@@ -51,8 +51,19 @@ export type SentMessage = {
   id: string;
   scheduledMessageId: string;
   recipientJid: string;
+  // Contact name now, else the name saved with the schedule, else the phone.
+  recipientName: string;
   messageTextSnapshot: string;
   status: SendStatus;
   error: string | null;
   sentAt: number;
+  // How many tries this entry stands for. Always 1 in history; the failed list
+  // folds the retries of one send into a single entry.
+  attempts: number;
+  // It counts as failed, but may have arrived all the same.
+  mayHaveSent: boolean;
+  // What WhatsApp said about it. `waiting`: no answer yet, which is not a
+  // failure. Null: it failed before that, or is older than this record.
+  delivery: 'waiting' | 'accepted' | 'delivered' | 'rejected' | null;
+  deliveryAt: number | null;
 };

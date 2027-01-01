@@ -5,8 +5,7 @@ import { env } from '../../config/env.js';
 import { sqlite } from '../../db/client.js';
 import { signSessionId } from '../../lib/cookie-signer.js';
 import { setCsrfCookie } from '../../lib/csrf.js';
-import { errors } from '../../lib/errors.js';
-import { anonymizeIp } from '../../lib/ip.js';
+import { AppError, errors } from '../../lib/errors.js';
 import { verifyPassword } from '../../lib/password.js';
 import { clearSessionCookies } from '../../lib/session-cookies.js';
 import { serializeUser } from '../../lib/user.js';
@@ -43,17 +42,21 @@ authRouter.post('/login', async (req, res, next) => {
     const emailKey = body.email.trim().toLowerCase();
 
     if (!loginIpBucket.take(ip) || !loginEmailBucket.take(emailKey)) {
-      throw errors.tooManyRequests('Too many login attempts. Try again shortly.');
+      throw errors.tooManyRequests('Too many tries. Wait a minute, then try again.');
     }
 
     const user = findUserByEmail(body.email);
-    const ok =
-      user && !user.disabledAt
-        ? await verifyPassword(user.passwordHash, body.password)
-        : false;
-
-    if (!user || user.disabledAt || !ok) {
+    if (!user || !(await verifyPassword(user.passwordHash, body.password))) {
       throw errors.unauthorized('Invalid email or password');
+    }
+    // Only to someone who knows the password. Everyone else gets the answer above,
+    // or this would tell which accounts exist.
+    if (user.disabledAt) {
+      throw new AppError(
+        'account_disabled',
+        403,
+        'This account is disabled. Ask the person who runs this Promitto to enable it again.',
+      );
     }
 
     // Multi-device is supported: other live sessions survive a new login. We
@@ -67,7 +70,7 @@ authRouter.post('/login', async (req, res, next) => {
       return createSession({
         userId: user.id,
         userAgent: req.headers['user-agent'] ?? null,
-        ip: anonymizeIp(req.ip),
+        ip: req.ip ?? null,
       });
     }).immediate();
 

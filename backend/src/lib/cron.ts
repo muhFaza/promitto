@@ -35,8 +35,12 @@ export function previewNextRuns(
 ): Date[] {
   const interval = CronExpressionParser.parse(expression, { tz });
   const out: Date[] = [];
-  for (let i = 0; i < count; i += 1) {
+  // Enough to show the next few and to notice short gaps. A 29 February would
+  // otherwise be worked out for 80 years ahead, and nothing else runs meanwhile.
+  const horizon = Date.now() + 366 * 24 * 60 * 60_000;
+  while (out.length < count) {
     out.push(interval.next().toDate());
+    if (out.at(-1)!.getTime() > horizon) break;
   }
   return out;
 }

@@ -18,6 +18,7 @@ import { authRouter } from './modules/auth/routes.js';
 import { contactsRouter } from './modules/contacts/routes.js';
 import { invitesRouter } from './modules/invites/routes.js';
 import { retentionSweeper, type RetentionStatus } from './modules/privacy/retention.js';
+import { schedulerPoller, type SchedulerStatus } from './modules/scheduler/poller.js';
 import { schedulerRouter } from './modules/scheduler/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
 import { versionRouter } from './modules/version/routes.js';
@@ -193,6 +194,16 @@ export function createApp(): Express {
       retention = undefined;
     }
 
+    // One timer drives everyone's messages. If it stops, messages are only late at
+    // first and nobody sees an error. How much there is to send is in the log only:
+    // this endpoint is public.
+    let scheduler: SchedulerStatus | undefined;
+    try {
+      scheduler = schedulerPoller.getStatus();
+    } catch {
+      scheduler = undefined;
+    }
+
     res.json({
       // `status` is driven by the DB check ALONE, deliberately. Do not fold WA
       // state into it: .github/workflows/deploy.yml greps for "status":"ok" to
@@ -206,6 +217,7 @@ export function createApp(): Express {
       ...(wa ? { wa } : {}),
       ...(mem ? { mem } : {}),
       ...(retention ? { retention } : {}),
+      ...(scheduler ? { scheduler } : {}),
     });
   });
 

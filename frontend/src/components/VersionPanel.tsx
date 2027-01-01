@@ -47,7 +47,7 @@ export function VersionPanel() {
         </div>
         {info?.commit ? (
           <div className="flex items-baseline justify-between gap-4 py-2.5">
-            <dt className="text-ink-soft">Commit</dt>
+            <dt className="text-ink-soft">Code version</dt>
             <dd>
               <a
                 className="font-mono text-ink underline underline-offset-4 hover:text-ink-soft"
@@ -62,7 +62,7 @@ export function VersionPanel() {
         ) : null}
         {info?.latest ? (
           <div className="flex items-baseline justify-between gap-4 py-2.5">
-            <dt className="text-ink-soft">Latest release</dt>
+            <dt className="text-ink-soft">Newest version</dt>
             <dd>
               <a
                 className="font-mono text-ink underline underline-offset-4 hover:text-ink-soft"
@@ -76,7 +76,7 @@ export function VersionPanel() {
           </div>
         ) : null}
         <div className="flex items-baseline justify-between gap-4 py-2.5">
-          <dt className="text-ink-soft">Source</dt>
+          <dt className="text-ink-soft">Code</dt>
           <dd>
             <a
               className="text-ink underline underline-offset-4 hover:text-ink-soft"
@@ -97,7 +97,7 @@ export function VersionPanel() {
 }
 
 function UpdateBadge({ info }: { info: VersionInfo }) {
-  if (!info.checkEnabled) return <Badge tone="neutral">check off</Badge>;
+  if (!info.checkEnabled) return <Badge tone="neutral">not checked</Badge>;
   // null is "we have not managed to ask", which must not read as "you are current".
   if (info.updateAvailable === null) return <Badge tone="neutral">unknown</Badge>;
   if (info.updateAvailable) return <Badge tone="warning">update available</Badge>;
@@ -106,16 +106,16 @@ function UpdateBadge({ info }: { info: VersionInfo }) {
 
 function describe(info: VersionInfo, timezone: string): string {
   if (!info.checkEnabled) {
-    return 'This server does not check for updates. Compare the version above against the releases page yourself.';
+    return 'This Promitto does not look for new versions.';
   }
   if (info.updateAvailable === null) {
-    return 'Could not reach GitHub to check for a newer release. The version above is still what is running.';
+    return 'Promitto could not check if there is a newer version.';
   }
   // Relative reads better than an absolute stamp for "how stale is this answer",
   // and formatCountdown already renders the past as "45m ago".
   const checked = info.checkedAt ? formatCountdown(info.checkedAt, Date.now(), timezone) : '';
   const when = checked ? ` Checked ${checked}.` : '';
   return info.updateAvailable
-    ? `A newer release exists. Only the admin of this server can update it.${when}`
-    : `This server is running the newest release.${when}`;
+    ? `There is a newer version. Only the admin can install it.${when}`
+    : `This is the newest version.${when}`;
 }

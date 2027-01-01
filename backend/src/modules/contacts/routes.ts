@@ -14,20 +14,17 @@ export const contactsRouter: Router = Router();
 contactsRouter.use(requireAuth, requirePasswordRotated, requireCsrf);
 
 const ListQuery = z.object({
-  search: z.string().max(200).optional(),
+  search: z.string().max(60).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 contactsRouter.get('/', (req, res, next) => {
   try {
     if (!req.user) throw errors.unauthorized();
     const query = ListQuery.parse(req.query);
-    const rows = service.list({
-      userId: req.user.id,
-      search: query.search,
-      limit: query.limit,
-    });
-    res.json({ contacts: rows.map(serializeContact) });
+    const { rows, total } = service.list({ userId: req.user.id, ...query });
+    res.json({ contacts: rows.map(serializeContact), total });
   } catch (err) {
     next(err);
   }
@@ -106,14 +103,14 @@ contactsRouter.post('/', async (req, res, next) => {
     const body = CreateBody.parse(req.body);
 
     const normalized = normalizeToE164(body.phone);
-    if (!normalized) throw errors.badRequest('Invalid phone number');
+    if (!normalized) throw errors.badRequest('That isn’t a complete phone number. Check it and try again.');
     if (!isUserJid(normalized.jid)) {
-      throw errors.badRequest('Only user numbers are supported (no groups)');
+      throw errors.badRequest('This only works with phone numbers of people, not groups.');
     }
 
     const existing = service.findByJid(req.user.id, normalized.jid);
     if (existing) {
-      throw errors.conflict('You already have a contact with that number');
+      throw errors.conflict('You already have a contact with this number.');
     }
 
     const verified = await sessionManager.verifyOnWhatsapp(

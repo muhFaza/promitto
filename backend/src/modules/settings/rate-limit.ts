@@ -45,7 +45,7 @@ export function requirePasswordVerifyBudget(
 ): void {
   if (!req.user) return next(errors.unauthorized());
   if (!passwordVerifyBucket.take(req.user.id)) {
-    return next(errors.tooManyRequests('Too many password confirmations. Try again in a moment.'));
+    return next(errors.tooManyRequests('Too many tries. Wait a minute, then try again.'));
   }
   next();
 }

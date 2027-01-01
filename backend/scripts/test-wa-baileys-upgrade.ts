@@ -132,7 +132,7 @@ async function checkStatusStanzas(): Promise<void> {
       content,
     };
     sock.ws.emit('CB:status', node);
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 200; i += 1) {
       const answer = sent.find((n) => n.attrs.id === id);
       if (answer) return answer;
       await sleep(50);
@@ -206,6 +206,10 @@ async function checkUpgradeRefusal(): Promise<void> {
     h.sock = fake;
     internals.handleConnectionUpdate(h, fake, { connection: 'close', lastDisconnect: { error } }, null);
     await sleep(50);
+    // The folder moves a moment after the status changes.
+    for (let i = 0; h.status === 'logged_out' && existsSync(h.authStatePath) && i < 100; i += 1) {
+      await sleep(50);
+    }
     if (h.reconnectTimer) clearTimeout(h.reconnectTimer);
     return { status: h.status, credsKept: existsSync(h.authStatePath) };
   };
@@ -250,7 +254,7 @@ async function checkUpgradeRefusal(): Promise<void> {
   await sleep(50);
   assert.equal(existsSync(h.authStatePath), true, 'must wait for the save in progress');
   finishSave();
-  await sleep(50);
+  for (let i = 0; existsSync(h.authStatePath) && i < 100; i += 1) await sleep(50);
   assert.equal(existsSync(h.authStatePath), false);
   console.log('PASS (3b) a logout waits for a credentials write before moving the folder');
 }

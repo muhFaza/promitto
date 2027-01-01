@@ -1,4 +1,5 @@
-import type { SignalKeyStore } from '@whiskeysockets/baileys';
+import { AuthFileCorruptError, type SignalKeyStore } from '@whiskeysockets/baileys';
+import { logger } from '../../lib/logger.js';
 
 async function* none(): AsyncGenerator<never> {}
 
@@ -11,11 +12,29 @@ async function* none(): AsyncGenerator<never> {}
  * retention setting we offer and grow a directory that sweepAuthState() reads
  * whole at boot. They only serve to decrypt poll votes, edits and the like,
  * which this app never reads.
+ *
+ * A key that can't be read counts as missing. Since 7.3 Baileys throws when a file
+ * and its .bak are both cut off, and as nothing ever replaces that file, no message
+ * would reach that phone again. Without a key it asks WhatsApp for a new one and
+ * writes the file anew, as earlier versions did.
  */
 export function withoutMessageSecrets(keys: SignalKeyStore): SignalKeyStore {
   const { list, listIds } = keys;
   return {
-    get: (type, ids) => (type === 'message-secret' ? {} : keys.get(type, ids)),
+    get: async (type, ids) => {
+      if (type === 'message-secret') return {};
+      // One by one, so that one bad file doesn't take the others with it.
+      const found = ids.map(async (id) => {
+        try {
+          return await keys.get(type, [id]);
+        } catch (err) {
+          if (!(err instanceof AuthFileCorruptError)) throw err;
+          logger.warn({ type }, 'wa key file is unreadable, going on without it');
+          return {};
+        }
+      });
+      return Object.assign({}, ...(await Promise.all(found)));
+    },
     set: async (data) => {
       const kept = { ...data };
       delete kept['message-secret'];

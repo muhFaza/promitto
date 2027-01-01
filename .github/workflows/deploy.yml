@@ -125,21 +125,36 @@ jobs:
       - name: Rotate previous image on VPS
         # Keep exactly one generation back as a rollback target. Named tags only —
         # no global prune, so other projects on this shared box are untouched.
+        #
+        # What is running, not what is tagged promitto:deploy: a run that stopped
+        # after shipping its image left an untested one under that tag, and the next
+        # run would have saved it as the version to go back to.
         run: |
           ssh vps 'set -e
-            docker image inspect promitto:previous >/dev/null 2>&1 && docker rmi -f promitto:previous || true
-            docker image inspect promitto:deploy   >/dev/null 2>&1 && docker tag promitto:deploy promitto:previous || true'
+            running="$(docker inspect promitto --format "{{.Image}}" 2>/dev/null || docker image inspect promitto:deploy --format "{{.Id}}" 2>/dev/null || true)"
+            if [ -n "$running" ]; then
+              old="$(docker image inspect promitto:previous --format "{{.Id}}" 2>/dev/null || true)"
+              docker tag "$running" promitto:previous
+              # Only once nothing names it any more: rmi by id would also delete an
+              # image someone has kept under a tag of its own.
+              if [ -n "$old" ] && [ "$(docker image inspect "$old" --format "{{len .RepoTags}}")" = 0 ]; then docker rmi "$old" >/dev/null 2>&1 || true; fi
+            fi'
 
       - name: Ship image
         run: docker save promitto:deploy | gzip -1 | ssh vps 'gunzip | docker load'
 
-      - name: Sync compose file
+      - name: Sync compose file and rollback script
         # scp rather than a VPS-side `git pull`: this box's fetch has silently
         # failed before and rolled a deployment back to a stale commit.
         # Only the compose file needs to travel — entrypoint.sh is baked into
         # the image by the Dockerfile, so the copy under ~/promitto/deploy is
         # not on the runtime path.
-        run: scp docker-compose.prod.yml "vps:$REMOTE_DIR/docker-compose.prod.yml"
+        #
+        # The rollback script goes along now, while a failure still stops the deploy.
+        # Copied during the rollback, a failed copy left the broken build running.
+        run: |
+          scp docker-compose.prod.yml "vps:$REMOTE_DIR/docker-compose.prod.yml"
+          scp deploy/restore-auth.sh "vps:$REMOTE_DIR/restore-auth.sh"
 
       - name: Restart with new image
         id: restart
@@ -155,20 +170,37 @@ jobs:
         env:
           WA_BEFORE: ${{ steps.baseline.outputs.wa_before }}
         run: |
-          if bash deploy/check-health.sh; then exit 0; fi
-          ssh vps 'docker compose -f '"$REMOTE_DIR"'/docker-compose.prod.yml logs --tail 80 promitto' || true
+          # Docker restarts a build that crashes, so one that dies every minute looks
+          # healthy in between. It also has to stay up, without a single restart.
+          state() { ssh vps 'docker inspect promitto --format "{{.Id}} {{.RestartCount}} {{.State.StartedAt}} {{.State.Running}}"'; }
+          if bash deploy/check-health.sh; then
+            before="$(state)"
+            sleep 120
+            after="$(state)"
+            if [ -n "$before" ] && [ "$before" = "$after" ] && [ "${after##* }" = true ]; then
+              echo "still up after two minutes"
+              exit 0
+            fi
+            echo "::error::it was healthy, then restarted within two minutes"
+          fi
+          # Never the container log: this repo is public, so its Actions output is
+          # too, and that log holds personal data. What kind of trouble it is, and
+          # where to look, is enough here.
+          ssh vps 'docker inspect promitto --format "status={{.State.Status}} exit={{.State.ExitCode}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}"' || true
+          echo "Read the log on the server: docker logs --tail 80 promitto"
           exit 1
 
       - name: Roll back on failure
         # Only if the restart step actually ran. A failure before that (build,
         # ssh setup, image transfer) leaves production untouched — rolling back
         # then would *downgrade* a container that is perfectly healthy.
-        # Steps after a failure are skipped, so `!= 'skipped'` is the discriminator.
-        if: failure() && steps.restart.outcome != 'skipped'
+        # Named outcomes rather than `!= 'skipped'`, so that nothing else counts.
+        # A cancelled run and the time limit need it as much as a failed one: both
+        # can leave a build running that nobody has checked.
+        if: (failure() || cancelled()) && contains(fromJSON('["success","failure","cancelled"]'), steps.restart.outcome)
         env:
           WA_BEFORE: ${{ steps.baseline.outputs.wa_before }}
         run: |
-          scp deploy/restore-auth.sh "vps:$REMOTE_DIR/restore-auth.sh"
           ssh vps 'set -e
             if docker image inspect promitto:previous >/dev/null 2>&1; then
               cd '"$REMOTE_DIR"'

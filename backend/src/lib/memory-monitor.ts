@@ -47,6 +47,9 @@ function gcKindOf(entry: unknown): number | undefined {
   return typeof kind === 'number' ? kind : undefined;
 }
 
+/** What the process is busy with, for the telemetry line. */
+export type Load = { waSessions: number; [what: string]: number | undefined };
+
 /** Compact snapshot for /api/health. Cheap enough to call per request. */
 export function memorySnapshot(): {
   rssMb: number;
@@ -73,7 +76,7 @@ class MemoryMonitor {
   // Injected rather than imported. lib/ never reaches into modules/ anywhere
   // else in this codebase, and a direct import of sessionManager here would put
   // a cycle one careless import away — manager.ts already imports lib/logger.
-  private waSessionCount: () => number = () => 0;
+  private getLoad: () => Load = () => ({ waSessions: 0 });
 
   // Zeroed every tick on purpose: gcPct must describe *this* interval. A
   // since-boot average converges to a flat line and would have shown nothing as
@@ -91,9 +94,9 @@ class MemoryMonitor {
   private gcWarned = false;
   private gcHighTicks = 0;
 
-  start(waSessionCount: () => number): void {
+  start(getLoad: () => Load): void {
     if (this.timer) return;
-    this.waSessionCount = waSessionCount;
+    this.getLoad = getLoad;
     this.windowStart = Date.now();
 
     // We only ever sum durations off these entries and drop them; retaining the
@@ -178,9 +181,9 @@ class MemoryMonitor {
           gcMajorPct: frac(windowMs > 0 ? gcMajorMs / windowMs : 0),
           gcCount,
           gcMajorCount,
-          // Correlates memory against paired sessions, which is the only way to
-          // price the next friend added to this box.
-          waSessions: this.waSessionCount(),
+          // Correlates memory against what the process is doing. Paired sessions are
+          // the only way to price the next friend added to this box.
+          ...this.getLoad(),
           uptimeSec: Math.round(process.uptime()),
           windowSec: Math.round(windowMs / 1000),
         },

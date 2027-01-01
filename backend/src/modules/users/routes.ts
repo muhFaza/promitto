@@ -54,10 +54,10 @@ usersRouter.post('/', async (req, res, next) => {
   try {
     const body = CreateUserBody.parse(req.body);
     if (body.timezone && !isValidIanaTimezone(body.timezone)) {
-      throw errors.badRequest('Invalid IANA timezone');
+      throw errors.badRequest('We don’t know this timezone. Use one like Asia/Jakarta.');
     }
     if (findUserByEmailAnyRole(body.email)) {
-      throw errors.conflict('A user with that email already exists');
+      throw errors.conflict('Someone with this email already has an account.');
     }
     const user = await createUser({
       email: body.email,
@@ -82,7 +82,7 @@ usersRouter.patch('/:id/disable', (req, res, next) => {
     const user = findUserById(id);
     if (!user) throw errors.notFound('user');
     if (!req.user) throw errors.unauthorized();
-    if (user.id === req.user.id) throw errors.badRequest('You cannot disable yourself');
+    if (user.id === req.user.id) throw errors.badRequest('You can’t disable your own account.');
 
     setDisabledAt(id, new Date());
     deleteAllSessionsForUser(id);
@@ -120,7 +120,7 @@ usersRouter.post('/:id/reset-password', async (req, res, next) => {
     // can unmount before it is read. Recovery would be SSH-only via
     // cli:reset-superuser-password.
     if (user.id === req.user.id) {
-      throw errors.badRequest('Change your own password from Settings instead');
+      throw errors.badRequest('Change your own password in Settings.');
     }
 
     // Scramble the existing password to something nobody has ever seen, THEN
@@ -149,7 +149,7 @@ usersRouter.delete('/:id', async (req, res, next) => {
     const user = findUserById(id);
     if (!user) throw errors.notFound('user');
     if (!req.user) throw errors.unauthorized();
-    if (user.id === req.user.id) throw errors.badRequest('You cannot delete yourself');
+    if (user.id === req.user.id) throw errors.badRequest('You can’t delete your own account here. Do that in Settings.');
 
     // Same teardown as the self-delete path in settings/routes.ts, and for the
     // same reasons — an admin-deleted account must not leave more behind than a

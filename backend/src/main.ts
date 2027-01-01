@@ -4,10 +4,14 @@ process.umask(0o077);
 import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { memoryMonitor } from './lib/memory-monitor.js';
+import { quietConsole } from './lib/quiet-console.js';
 import { retentionSweeper } from './modules/privacy/retention.js';
 import { schedulerPoller } from './modules/scheduler/poller.js';
 import { sessionManager } from './modules/wa-sessions/manager.js';
 import { createApp } from './server.js';
+
+// Before any socket opens: libsignal prints private keys otherwise.
+quietConsole();
 
 const app = createApp();
 
@@ -17,6 +21,8 @@ const server = app.listen(env.PORT, () => {
 
 const BOOT_RESTORE_TIMEOUT_MS = 30_000;
 const SHUTDOWN_TIMEOUT_MS = 30_000;
+
+let shuttingDown = false;
 
 void (async () => {
   let restoreTimer: NodeJS.Timeout | undefined;
@@ -38,20 +44,24 @@ void (async () => {
   } finally {
     if (restoreTimer) clearTimeout(restoreTimer);
   }
+  // Told to stop while it was still restoring: everything below has been stopped
+  // already, and starting it now would send messages on closing connections.
+  if (shuttingDown) return;
   schedulerPoller.start();
   // Started after the restore race, not before: the supervisor and restoreAll
   // both open sockets, and letting them overlap would race the same handle.
   sessionManager.startSupervisor();
   // Last, so the first window measures a settled process rather than the
-  // allocation storm of boot. The session count is passed as a getter to keep
-  // lib/ from importing modules/ — see the note in memory-monitor.ts.
-  memoryMonitor.start(() => sessionManager.getConnectedCount());
+  // allocation storm of boot. The counts are passed as a getter to keep lib/ from
+  // importing modules/ — see the note in memory-monitor.ts.
+  memoryMonitor.start(() => ({
+    waSessions: sessionManager.getConnectedCount(),
+    ...schedulerPoller.getLoad(),
+  }));
   // Last of all: its first pass walks every user and deletes, and there is no
   // reason for that to compete with restoring sockets.
   retentionSweeper.start();
 })();
-
-let shuttingDown = false;
 
 async function shutdown(signal: string, exitCode = 0): Promise<void> {
   // Idempotent: a second signal, or a fault raised while we are already

@@ -1,6 +1,6 @@
 {
   "name": "promitto-backend",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Promitto backend \u2014 Express + Drizzle + SQLite",
@@ -14,7 +14,7 @@
     "cli:reset-superuser-password": "tsx src/cli/reset-superuser-password.ts",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "verify": "mkdir -p data && tsx scripts/test-ip-anonymize.ts && tsx scripts/test-version-compare.ts && tsx scripts/test-wa-version.ts && tsx scripts/test-wa-logout.ts && tsx scripts/test-wa-baileys-upgrade.ts && tsx scripts/test-superuser-guard.ts && tsx scripts/test-retention-sweep.ts && tsx scripts/test-interaction-flush.ts && tsx scripts/test-signal-tx-isolation.ts",
+    "verify": "mkdir -p data && tsx scripts/test-ip-anonymize.ts && tsx scripts/test-version-compare.ts && tsx scripts/test-wa-version.ts && tsx scripts/test-wa-logout.ts && tsx scripts/test-wa-baileys-upgrade.ts && tsx scripts/test-superuser-guard.ts && tsx scripts/test-retention-sweep.ts && tsx scripts/test-interaction-flush.ts && tsx scripts/test-signal-tx-isolation.ts && tsx scripts/test-quiet-console.ts && tsx scripts/test-http-privacy.ts && tsx scripts/test-scheduler-send.ts && tsx scripts/test-scheduler-lists.ts && tsx scripts/test-link-code.ts",
     "test:signal-tx": "tsx scripts/test-signal-tx-isolation.ts"
   },
   "dependencies": {
