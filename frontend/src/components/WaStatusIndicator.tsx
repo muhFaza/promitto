@@ -1,17 +1,16 @@
 import type { WaStatus } from '../api/wa';
 import { cn } from '../lib/cn';
+import { shortStatus } from '../lib/wa-words';
 
 type Tone = 'live' | 'pending' | 'idle' | 'danger';
 
-type Meta = { label: string; tone: Tone };
-
-const META: Record<WaStatus, Meta> = {
-  connected: { label: 'Live', tone: 'live' },
-  connecting: { label: 'Linking', tone: 'pending' },
-  qr_pending: { label: 'Scan QR', tone: 'pending' },
-  disconnected: { label: 'Idle', tone: 'idle' },
-  logged_out: { label: 'Logged out', tone: 'idle' },
-  failed: { label: 'Failed', tone: 'danger' },
+const TONES: Record<WaStatus, Tone> = {
+  connected: 'live',
+  connecting: 'pending',
+  qr_pending: 'pending',
+  disconnected: 'idle',
+  logged_out: 'idle',
+  failed: 'danger',
 };
 
 const DOT: Record<Tone, string> = {
@@ -31,7 +30,7 @@ const TEXT: Record<Tone, string> = {
 type DotProps = { status: WaStatus; size?: 'sm' | 'md' };
 
 export function WaStatusDot({ status, size = 'sm' }: DotProps) {
-  const tone = META[status].tone;
+  const tone = TONES[status];
   const dim = size === 'md' ? 'h-2.5 w-2.5' : 'h-2 w-2';
   const pulse = tone === 'pending' || tone === 'live';
   return (
@@ -49,19 +48,18 @@ export function WaStatusDot({ status, size = 'sm' }: DotProps) {
   );
 }
 
-type LabelProps = { status: WaStatus; className?: string };
+type LabelProps = { status: WaStatus; linked: boolean; className?: string };
 
-export function WaStatusLabel({ status, className }: LabelProps) {
-  const { label, tone } = META[status];
+export function WaStatusLabel({ status, linked, className }: LabelProps) {
   return (
     <span
       className={cn(
-        'text-[10px] font-medium uppercase tracking-wide',
-        TEXT[tone],
+        'text-[13px] font-medium',
+        TEXT[TONES[status]],
         className,
       )}
     >
-      {label}
+      {shortStatus(status, linked)}
     </span>
   );
 }

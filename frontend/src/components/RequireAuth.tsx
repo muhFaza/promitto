@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../stores/auth';
 import { Spinner } from './ui/Spinner';
@@ -11,16 +11,10 @@ type Props = {
 export function RequireAuth({ children, requireSuperuser = false }: Props) {
   const status = useAuthStore((s) => s.status);
   const user = useAuthStore((s) => s.user);
-  const fetchMe = useAuthStore((s) => s.fetchMe);
   const location = useLocation();
 
-  useEffect(() => {
-    if (status === 'idle') {
-      void fetchMe();
-    }
-  }, [status, fetchMe]);
-
-  if (status === 'idle' || status === 'loading') {
+  // SessionCheck around this one has already found out who it is.
+  if (status === 'loading') {
     return (
       <div className="flex min-h-screen items-center justify-center text-ink-muted">
         <Spinner size={24} />
@@ -29,7 +23,7 @@ export function RequireAuth({ children, requireSuperuser = false }: Props) {
   }
 
   if (status === 'unauthorized' || !user) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
 
   if (user.mustChangePassword && location.pathname !== '/app/settings') {

@@ -1,17 +1,29 @@
 import type { Contact } from '../lib/types';
 import { apiRequest } from './client';
 
-export function list(params: { search?: string; limit?: number } = {}) {
+/** The longest search the server takes. */
+export const MAX_SEARCH = 60;
+
+/** Some contacts have no name. Everywhere they go by their number. */
+const named = (c: Contact): Contact =>
+  c.displayName.trim() ? c : { ...c, displayName: c.phone };
+
+export async function list(
+  params: { search?: string; limit?: number; offset?: number } = {},
+) {
   const qs = new URLSearchParams();
   if (params.search) qs.set('search', params.search);
   if (params.limit) qs.set('limit', String(params.limit));
+  if (params.offset) qs.set('offset', String(params.offset));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiRequest<{ contacts: Contact[] }>(`/api/contacts${suffix}`);
+  const r = await apiRequest<{ contacts: Contact[]; total: number }>(`/api/contacts${suffix}`);
+  return { ...r, contacts: r.contacts.map(named) };
 }
 
-export function recent(limit?: number) {
+export async function recent(limit?: number) {
   const suffix = limit ? `?limit=${limit}` : '';
-  return apiRequest<{ contacts: Contact[] }>(`/api/contacts/recent${suffix}`);
+  const r = await apiRequest<{ contacts: Contact[] }>(`/api/contacts/recent${suffix}`);
+  return { contacts: r.contacts.map(named) };
 }
 
 export function create(input: { phone: string; displayName: string }) {

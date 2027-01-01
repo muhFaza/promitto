@@ -1,14 +1,16 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { cn } from '../../lib/cn';
 import { useAuthStore } from '../../stores/auth';
 import { useWaStore } from '../../stores/wa';
+import { HeaderNav } from './AppNav';
 import { WaStatusDot, WaStatusLabel } from '../WaStatusIndicator';
 
 export function AppHeader() {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const status = useWaStore((s) => s.status);
+  const linked = useWaStore((s) => s.jid !== null);
+  const known = useWaStore((s) => s.known);
   const streamStale = useWaStore((s) => s.streamStale);
   const fetchStatus = useWaStore((s) => s.fetchStatus);
   const subscribe = useWaStore((s) => s.subscribe);
@@ -22,53 +24,52 @@ export function AppHeader() {
     return () => unsub();
   }, [fetchStatus, subscribe]);
 
+  const [leaving, setLeaving] = useState(false);
+
   async function handleLogout() {
-    await logout();
-    navigate('/login', { replace: true });
+    if (leaving) return;
+    setLeaving(true);
+    try {
+      await logout();
+      navigate('/login', { replace: true });
+    } catch {
+      // Still signed in. The store has already said so.
+      setLeaving(false);
+    }
   }
 
   return (
     <header className="border-b border-rule bg-paper">
-      <div className="mx-auto flex max-w-5xl items-end justify-between gap-4 px-6 py-4">
-        <Link to="/app" className="group block" aria-label="Promitto home">
-          <div className="font-display text-[22px] italic leading-none text-ink transition-colors group-hover:text-accent">
-            Promitto
-          </div>
-          <div className="eyebrow mt-1">scheduled messages</div>
+      <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-x-4 px-4 py-2 sm:px-6">
+        <Link
+          to="/app"
+          className="flex min-h-[44px] items-center font-display text-[22px] italic leading-none text-ink transition-colors hover:text-accent"
+          aria-label="Promitto home"
+        >
+          Promitto
         </Link>
 
-        <div className="flex items-center gap-5">
-          <Link
-            to="/app/wa"
-            aria-label={
-              streamStale
-                ? `WhatsApp status: ${status}, last known — live updates disconnected`
-                : `WhatsApp status: ${status}`
-            }
-            className={cn(
-              'flex items-center gap-2 border-b border-transparent pb-0.5 transition-colors hover:border-ink',
-              // Dimming alone would be a colour-only signal, so the word carries
-              // the meaning and the opacity just reinforces it.
-              streamStale && 'opacity-60',
-            )}
-          >
-            <WaStatusDot status={status} />
-            <WaStatusLabel status={status} className="hidden sm:inline" />
-            {streamStale && (
-              <span className="text-[10px] font-medium uppercase tracking-wide text-ink-muted">
-                stale
-              </span>
-            )}
-          </Link>
+        <HeaderNav />
 
-          {/* Without this the stale state is a dead end. AppHeader is mounted by
-              the layout route now, so it survives navigation and its subscribe()
-              effect never runs a second time — only a full page reload would
-              reopen the stream. A deploy takes the backend away for longer than
-              the retry budget, so ordinary deploys would otherwise leave every
-              open tab reading "stale" until someone thought to refresh.
-              Sibling of the Link, not a child: a button inside an anchor is
-              invalid HTML and swallows the click. */}
+        {/* Wraps on the narrowest phones, where it can't all fit in one line. */}
+        <div className="flex flex-wrap items-center justify-end gap-x-3 sm:gap-x-4">
+          {/* Nothing until the server has answered: the store starts on
+              "disconnected", and flashing that on every open is a false alarm. */}
+          {known && (
+            <Link
+              to="/app/wa"
+              className="flex min-h-[44px] items-center gap-2"
+            >
+              <WaStatusDot status={status} />
+              <WaStatusLabel status={status} linked={linked} />
+              {streamStale && (
+                <span className="text-[12px] text-ink-muted">(may be old)</span>
+              )}
+            </Link>
+          )}
+
+          {/* useCatchUp does this by itself every 15s; this is for not waiting.
+              Sibling of the Link: a button inside an anchor is invalid HTML. */}
           {streamStale && (
             <button
               type="button"
@@ -76,34 +77,29 @@ export function AppHeader() {
                 void fetchStatus().catch(() => {});
                 subscribe();
               }}
-              className="eyebrow border-b border-transparent transition-colors hover:border-ink hover:text-ink"
+              className="min-h-[44px] text-[13px] text-ink underline underline-offset-4"
             >
-              Reconnect
+              Check again
             </button>
-          )}
-
-          {user && (
-            <div className="hidden text-right md:block">
-              <div className="font-mono text-[11px] text-ink-soft">
-                {user.email}
-              </div>
-              <button
-                type="button"
-                onClick={handleLogout}
-                className="eyebrow mt-0.5 transition-colors hover:text-ink"
-              >
-                Log out →
-              </button>
-            </div>
           )}
 
           <button
             type="button"
-            onClick={handleLogout}
-            className="eyebrow transition-colors hover:text-ink md:hidden"
-            aria-label="Log out"
+            onClick={() => void handleLogout()}
+            // aria-disabled rather than disabled, which would drop keyboard focus.
+            aria-disabled={leaving}
+            // On a phone there is no room for all of it.
+            aria-label={leaving ? undefined : 'Sign out of Promitto'}
+            title={user?.email}
+            className="min-h-[44px] text-[13px] text-ink-muted transition-colors hover:text-ink"
           >
-            Log out →
+            {leaving ? (
+              'Signing out…'
+            ) : (
+              <>
+                Sign out<span className="hidden sm:inline"> of Promitto</span>
+              </>
+            )}
           </button>
         </div>
       </div>

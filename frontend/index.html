@@ -16,9 +16,24 @@
     <!-- noindex, not just robots.txt: that file only asks crawlers not to fetch. -->
     <meta name="robots" content="noindex, nofollow" />
     <title>Promitto — scheduled messages</title>
+    <!-- React replaces what is inside #root. Until then, a slow connection would
+         show an empty page, so say something after a moment. CSS only: the CSP
+         allows no inline script. -->
+    <style>
+      @keyframes boot-show { to { visibility: visible; } }
+      .boot { padding: 40vh 24px 0; text-align: center; font: 16px/1.5 system-ui, sans-serif; color: #3d3a36; }
+      .boot p { margin: 0; visibility: hidden; animation: boot-show 0s 1.5s forwards; }
+      .boot p + p { animation-delay: 15s; }
+      .boot a { display: inline-block; padding: 10px 12px; color: #1a1a1a; text-decoration: underline; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot">
+        <p>Loading Promitto…</p>
+        <p>This is taking long. <a href="">Try again</a></p>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

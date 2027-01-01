@@ -3,10 +3,16 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestWaWebVersion,
   isLidUser,
+  jidDecode,
   jidNormalizedUser,
   useMultiFileAuthState,
+  WAMessageStatus,
+  type AuthenticationCreds,
+  type BinaryNode,
   type Contact as BaileysContact,
   type ConnectionState,
+  type UserFacingSocketConfig,
+  type WAMessageKey,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import { EventEmitter } from 'node:events';
@@ -16,17 +22,43 @@ import pino from 'pino';
 import { env } from '../../config/env.js';
 import { isUserJid, phoneFromJid } from '../../lib/jid.js';
 import { logger } from '../../lib/logger.js';
+import type { NormalizedPhone } from '../../lib/phone.js';
 import * as contactsService from '../contacts/service.js';
+import { isNews, recordDelivery, type Delivery } from '../scheduler/delivery.js';
+import {
+  findLog,
+  MESSAGE_ID_PREFIX,
+  NO_RECIPIENT_ERROR,
+  WA_REJECTED_ERROR,
+} from '../scheduler/service.js';
 import { isContactSyncEnabled } from '../users/service.js';
 import { withoutMessageSecrets } from './auth-keys.js';
 import { closeDetail, isRevoked, isTakenOver, isUnknownConflict } from './close-reason.js';
+import {
+  checkCodeLimit,
+  CODE_BROWSER,
+  CodePairing,
+  countCode,
+  explainRefusal,
+  refusals,
+  startAfresh,
+  storedLink,
+  watchForCode,
+} from './pairing-code.js';
 import {
   getConnection,
   listRestorable,
   resetOrphanQrPending,
   upsertStatus,
 } from './service.js';
-import type { SessionEvent, WaSnapshot, WaStatus } from './types.js';
+import type {
+  LinkCode,
+  LiveConnection,
+  SendResult,
+  SessionEvent,
+  WaSnapshot,
+  WaStatus,
+} from './types.js';
 import { WaVersionCache, type WaVersion } from './wa-version.js';
 
 // 7 attempts is a 1,2,4,8,16,32,60s ladder ≈ 123s, which also makes the
@@ -57,6 +89,10 @@ const STABLE_CONNECTION_MS = 60_000;
 const RECONCILE_INTERVAL_MS = 60_000;
 const RECONCILE_BASE_BACKOFF_MS = 60_000;
 const RECONCILE_MAX_BACKOFF_MS = 15 * 60_000;
+// Baileys keeps the number and LID of everyone it comes across in memory for three
+// days, group members included, with no limit: about 1MB for every 1,200 people.
+// All of it is on disk as well, so it is dropped once an hour.
+const LID_CACHE_MS = 60 * 60_000;
 // A session down longer than this is the signal that was missing entirely
 // during the production incident: WhatsApp was dead for 1h15m behind a green
 // health check because nothing ever logged the gap.
@@ -174,6 +210,10 @@ type Handle = {
   // restoreAll() can't race openSocket's `h.sock = sock` assignment and leak
   // a live Baileys connection.
   openPromise: Promise<void> | null;
+  // Linking with a code: the attempt h.sock is being used for, if any, and the
+  // request that is still getting one.
+  pairing: CodePairing | null;
+  codeRequest: Promise<LinkCode> | null;
   syncDebounceTimer: NodeJS.Timeout | null;
   pendingContacts: Map<string, PendingContact>;
   // jid → newest interaction seen, epoch ms. Nothing else from the WA payloads
@@ -208,9 +248,21 @@ type Handle = {
   // different set of pictures.
   avatarCache: Map<string, AvatarCacheEntry>;
   intentionalClose: boolean;
-  // creds.json writes still running. Baileys fires creds.update without waiting,
-  // so a teardown has to wait for these itself: exiting between the two renames
-  // of a save leaves no creds.json, only its .bak.
+  // The message on its way out, and how to end the wait for it: with null when
+  // WhatsApp has it, else with an error. One at a time, the scheduler sees to that.
+  sending: { id: string; settle: (error: string | null) => void } | null;
+  // Sends in a row that got stuck, each of which cost a connection.
+  stuckSends: number;
+  // Answers the database refused when they came, by message id. WhatsApp says each
+  // only once.
+  unstoredAnswers: Map<string, Delivery>;
+  // Epoch ms when WhatsApp said this connection has everything that arrived while
+  // we were away; 0 until then. See liveConnection().
+  caughtUpAt: number;
+  // Writes to the auth folder still running: creds.json, and the keys that change
+  // with every message. Baileys waits for neither when a connection ends, so a
+  // teardown and the next connection have to. Exiting between the two renames of a
+  // save leaves only its .bak: no creds.json, or a key that is one step behind.
   credSaves: Set<Promise<void>>;
 };
 
@@ -241,6 +293,30 @@ const AVATAR_CACHE_MAX = 1_000;
 const AVATAR_TTL_MS = 6 * 60 * 60 * 1_000;
 const AVATAR_MISS_TTL_MS = 10 * 60 * 1_000;
 
+// How long one send may take before we give up on it. Baileys has no overall limit
+// on sendMessage(): each of its lookups may take a minute, one after another, and
+// they don't notice when the connection closes under them.
+const SEND_TIMEOUT_MS = 45_000;
+const SEND_TIMEOUT = 'send_timeout';
+const CONNECTION_LOST = 'connection_lost';
+const WA_NOT_CONNECTED = 'wa_not_connected';
+
+// A backstop: answers arrive one by one, and are stored at once unless the
+// database is broken.
+const UNSTORED_ANSWERS_MAX = 200;
+
+// WhatsApp says when it has sent everything we missed, but Baileys may still be
+// working through it, one item after the other, and some of those wait on the
+// network. Until the receipts among them are in, sending something again could be
+// for nothing.
+const CATCH_UP_MS = 2 * 60_000;
+// And if it never says so, this long after connecting is taken as caught up.
+const CATCH_UP_WITHOUT_WORD_MS = 10 * 60_000;
+
+// How long it may take to get a code, from opening the connection to the answer.
+const CODE_READY_MS = 35_000;
+const STOPPED = 'Stopped before the code was used.';
+
 // The lookup is a plain fetch with no timeout of its own, and openSocket() waits
 // on it: without a ceiling, one that hangs would leave the session "connecting"
 // with nothing to retry it.
@@ -261,8 +337,14 @@ class SessionManager {
   // Set once by shutdown() and never cleared — the process is on its way out.
   // Distinct from supervisorStopped, which only gates the reconcile loop.
   private stopped = false;
+  private connectedListener: ((userId: string) => void) | null = null;
   // Epoch ms of the last reconcile tick; 0 until the supervisor has run once.
   private lastReconcileAt = 0;
+  private lidCachesDroppedAt = Date.now();
+  // Fields rather than constants so the test suite doesn't have to wait.
+  private sendTimeoutMs = SEND_TIMEOUT_MS;
+  private catchUpMs = CATCH_UP_MS;
+  private codeReadyMs = CODE_READY_MS;
 
   ensureHandle(userId: string): Handle {
     let h = this.handles.get(userId);
@@ -290,6 +372,8 @@ class SessionManager {
       connectPromise: null,
       disconnectPromise: null,
       openPromise: null,
+      pairing: null,
+      codeRequest: null,
       syncDebounceTimer: null,
       pendingContacts: new Map(),
       pendingInteractions: new Map(),
@@ -301,6 +385,10 @@ class SessionManager {
       interactionDebounceTimer: null,
       avatarCache: new Map(),
       intentionalClose: false,
+      sending: null,
+      stuckSends: 0,
+      unstoredAnswers: new Map(),
+      caughtUpAt: 0,
       credSaves: new Set(),
     };
     h.events.setMaxListeners(32);
@@ -310,10 +398,11 @@ class SessionManager {
 
   getSnapshot(userId: string): WaSnapshot {
     const h = this.handles.get(userId);
-    if (h) return { status: h.status, jid: h.jid, lastError: h.lastError };
+    const code = this.getLinkCode(userId);
+    if (h) return { status: h.status, jid: h.jid, lastError: h.lastError, code };
     const row = getConnection(userId);
-    if (row) return { status: row.status, jid: row.jid, lastError: row.lastError };
-    return { status: 'disconnected', jid: null, lastError: null };
+    if (row) return { status: row.status, jid: row.jid, lastError: row.lastError, code };
+    return { status: 'disconnected', jid: null, lastError: null, code };
   }
 
   getLatestQr(userId: string): string | null {
@@ -336,6 +425,13 @@ class SessionManager {
         // ignored — we'll attempt a fresh connect below
       }
     }
+
+    // They want a QR code instead of the code they have. That connection goes
+    // first, so there is never a second one next to it.
+    if (h.pairing && !h.pairing.linked && !h.codeRequest) {
+      await this.disconnect(userId, { logout: false });
+    }
+    if (h.codeRequest) throw refusals.busy();
 
     // Already in a productive state *and* actually driving a socket — no new
     // one needed. Gating on status as well as connectPromise closes the race
@@ -387,6 +483,7 @@ class SessionManager {
     }
 
     h.reconnectAttempts = 0;
+    h.stuckSends = 0;
     h.immediateRestarts = 0;
     this.resetReconcileState(h);
     h.connectPromise = this.runConnect(h);
@@ -395,6 +492,126 @@ class SessionManager {
     } finally {
       h.connectPromise = null;
     }
+  }
+
+  getLinkCode(userId: string): LinkCode | null {
+    return this.handles.get(userId)?.pairing?.toJSON() ?? null;
+  }
+
+  /**
+   * Link a number with a code the user types into WhatsApp. Only for an account
+   * without a link: anything on disk that is or may be one is refused before
+   * anything else happens, so an existing link can't be touched from here.
+   */
+  async linkWithCode(userId: string, phone: NormalizedPhone): Promise<LinkCode> {
+    const h = this.ensureHandle(userId);
+    if (h.codeRequest) throw refusals.busy();
+    h.codeRequest = this.runLinkWithCode(h, phone);
+    try {
+      return await h.codeRequest;
+    } finally {
+      h.codeRequest = null;
+    }
+  }
+
+  private async runLinkWithCode(h: Handle, phone: NormalizedPhone): Promise<LinkCode> {
+    if (h.disconnectPromise) await h.disconnectPromise.catch(() => {});
+    await this.refuseIfLinked(h);
+    checkCodeLimit(h.userId);
+    // Closes whatever is showing a QR code or an older code, and stops its retries.
+    await this.disconnect(h.userId, { logout: false });
+    // Again, now that nothing else can still be linking.
+    await this.refuseIfLinked(h);
+
+    const pairing = new CodePairing(phone.e164);
+    h.pairing = pairing;
+    let timer: NodeJS.Timeout | undefined;
+    const tooSlow = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('not ready in time')), this.codeReadyMs);
+    });
+    try {
+      // The losers of these races are left to settle on their own, as in sendText().
+      const { sock, lastsMs } = await Promise.race([
+        this.openForCode(h, pairing),
+        pairing.over,
+        tooSlow,
+      ]);
+      const expiresAt = Date.now() + lastsMs;
+      countCode(h.userId);
+      // Baileys puts the code into creds.update as well. Nothing of that is stored
+      // until the phone has confirmed, see secureSaveCreds().
+      const code = await Promise.race([
+        sock.requestPairingCode(phone.digits),
+        pairing.over,
+        tooSlow,
+      ]);
+      if (h.pairing !== pairing) throw refusals.busy();
+      pairing.expiresAt = expiresAt;
+      pairing.code = code;
+    } catch (err) {
+      // Not the error itself: it can carry what we sent.
+      logger.warn({ userId: h.userId, reason: toMessage(err) }, 'wa link code not given');
+      if (h.pairing === pairing) await this.disconnect(h.userId, { logout: false });
+      throw explainRefusal(h.userId, err);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    logger.info({ userId: h.userId }, 'wa link code given');
+    const value = pairing.toJSON()!;
+    this.trySetStatus(h, 'qr_pending', { error: null });
+    h.events.emit('event', { type: 'code', value } satisfies SessionEvent);
+    return value;
+  }
+
+  private async refuseIfLinked(h: Handle): Promise<void> {
+    if (h.status === 'connected' || h.pairing?.linked) throw refusals.linked();
+    // Confirmed on the phone a moment ago, and not stored yet.
+    if (h.sock?.authState?.creds.account) throw refusals.linked();
+    await this.settleCredSaves(h);
+    const stored = await storedLink(h.authStatePath);
+    if (stored === 'linked') throw refusals.stored();
+    if (stored === 'unknown') throw refusals.unknown();
+  }
+
+  private async openForCode(
+    h: Handle,
+    pairing: CodePairing,
+  ): Promise<{ sock: WASocket; lastsMs: number }> {
+    await this.openSocket(h);
+    const { sock } = h;
+    if (!sock || h.pairing !== pairing) throw new Error('no connection');
+    const lastsMs = await watchForCode(sock, (why) => {
+      if (h.pairing !== pairing || pairing.linked) return;
+      logger.info({ userId: h.userId, why }, 'wa link code ended by whatsapp');
+      this.disconnect(h.userId, { logout: false })
+        .then(() => this.trySetStatus(h, 'disconnected', { error: why }))
+        .catch((err: unknown) => logger.error({ err, userId: h.userId }, 'wa link code end failed'));
+    });
+    return { sock, lastsMs };
+  }
+
+  // The phone has confirmed the code. Baileys calls this inside creds.update, so
+  // the save that follows is the first one of this link.
+  private codeAccepted(h: Handle, pairing: CodePairing, creds: AuthenticationCreds): void {
+    pairing.linked = true;
+    pairing.code = null;
+    creds.pairingCode = undefined;
+    logger.info({ userId: h.userId }, 'wa linked with a code');
+    // 'connecting' is one of the statuses the next boot restores. From here on a
+    // restart has to come back to this link, not forget it.
+    this.trySetStatus(h, 'connecting', {
+      error: null,
+      jid: creds.me ? normalizeOwnJid(creds.me.id) : null,
+    });
+    h.events.emit('event', { type: 'code', value: null } satisfies SessionEvent);
+  }
+
+  private endPairing(h: Handle, why?: string): void {
+    if (!h.pairing) return;
+    h.pairing.end(why);
+    h.pairing = null;
+    h.events.emit('event', { type: 'code', value: null } satisfies SessionEvent);
   }
 
   // Resolves when the socket reaches a settled state (connected / qr_pending /
@@ -474,6 +691,8 @@ class SessionManager {
       const stale = h.sock;
       h.sock = null;
       h.abandonedSocks.add(stale);
+      // Its close event is ignored from here on, so this is the only chance.
+      h.sending?.settle(CONNECTION_LOST);
       logger.warn(
         { userId: h.userId, status: h.status },
         'wa opening over an existing socket — closing the old one first',
@@ -487,19 +706,33 @@ class SessionManager {
       }
     }
 
+    // The connection before this one may still be writing in there, or the folder is
+    // being moved aside because WhatsApp refused that login.
+    await this.settleCredSaves(h);
     await fs.mkdir(h.authStatePath, { recursive: true, mode: 0o700 });
     await fs.chmod(h.authStatePath, 0o700);
-
     const { state, saveCreds } = await useMultiFileAuthState(h.authStatePath);
+    // Linking with a code. Once the phone has confirmed, what was just read is the
+    // new link itself, and it is used like any other.
+    const pairing = h.pairing?.linked ? null : h.pairing;
+    if (pairing) {
+      // Checked before we got here. This is the last moment it could still matter.
+      if (state.creds.me) throw refusals.stored();
+      startAfresh(state.creds);
+    }
     // Only creds.json needs hardening after a save; every other file in here
     // (pre-keys, sender keys) is written by this process under the 0077 umask.
     const secureSaveCreds = async () => {
+      // Until the phone has confirmed there is nothing to keep, only a code that
+      // must not be stored.
+      if (pairing && !pairing.linked) return;
       await saveCreds();
       await this.chmodAuthFile(h.authStatePath, 'creds.json');
     };
     await this.sweepAuthState(h.authStatePath);
 
     this.setStatus(h, 'connecting', { error: null });
+    h.caughtUpAt = 0;
 
     const version = await waVersion.get();
     // That can take seconds. If a logout, disconnect or shutdown began
@@ -507,30 +740,55 @@ class SessionManager {
     // logout() on one that is still connecting throws instead of closing it.
     if (this.stopped || h.intentionalClose) return;
 
-    const sock = makeWASocket({
-      auth: { creds: state.creds, keys: withoutMessageSecrets(state.keys) },
+    // A socket that was logged out or replaced can still have something to save.
+    // That would put a dead login back, or overwrite what the one in use has saved.
+    let own: WASocket | null = null;
+    const isStale = () => own !== null && (h.abandonedSocks.has(own) || (h.sock ?? own) !== own);
+    const keys = withoutMessageSecrets(state.keys);
+    const sock = this.createSocket({
+      auth: {
+        creds: state.creds,
+        keys: {
+          ...keys,
+          set: async (data) => {
+            if (!isStale()) await this.trackSave(h, Promise.resolve(keys.set(data)));
+          },
+        },
+      },
       logger: baileysLogger,
-      browser: ['Promitto', 'Desktop', '1.0'],
+      browser: ['Promitto', pairing ? CODE_BROWSER : 'Desktop', '1.0'],
       syncFullHistory: false,
       markOnlineOnConnect: false,
+      // Asked for when a recipient's phone could not decrypt a message. Baileys
+      // remembers the last 256 it sent on the same connection; for older ones, or
+      // after a reconnect, they would be stuck on "Waiting for this message".
+      getMessage: async (key) => {
+        const log = key.id && key.fromMe ? findLog(h.userId, key.id) : null;
+        if (!log || !(await this.isChatWith(h, key.remoteJid, log.recipientJid))) return undefined;
+        return { extendedTextMessage: { text: log.messageTextSnapshot } };
+      },
       ...(version ? { version } : {}),
     });
 
+    own = sock;
     h.sock = sock;
 
     sock.ev.on('creds.update', () => {
-      // A socket that was logged out or replaced can still emit this. Saving then
-      // would put a dead login back, or overwrite the one in use.
-      if (h.abandonedSocks.has(sock) || (h.sock !== null && h.sock !== sock)) return;
+      if (isStale()) return;
+      // Not once we are closing it: WhatsApp then never hears that we agreed, and
+      // the link doesn't exist.
+      if (pairing && h.pairing === pairing && !pairing.linked && !h.intentionalClose) {
+        if (state.creds.account) this.codeAccepted(h, pairing, state.creds);
+      }
       // Must not reject: an unhandled rejection is fatal to the process now,
       // and losing one creds write is far less bad than a restart loop that
       // never gets far enough to write them either.
-      const save = secureSaveCreds()
-        .catch((err: unknown) => {
+      void this.trackSave(
+        h,
+        secureSaveCreds().catch((err: unknown) => {
           logger.error({ err, userId: h.userId }, 'wa creds save failed');
-        })
-        .finally(() => h.credSaves.delete(save));
-      h.credSaves.add(save);
+        }),
+      );
     });
 
     // The socket goes in with the update so the handler can tell whether the
@@ -564,8 +822,25 @@ class SessionManager {
       this.handleChatRecency(h, cs);
     });
 
+    // WhatsApp's answers to our own messages. Baileys has an event for receipts
+    // and for rejections, but none for a plain "accepted": handleMessageAck
+    // (messages-recv.js:2509) says nothing about an ack that carries no error. So
+    // acks are read where Baileys itself reads them, which covers both outcomes.
+    sock.ws.on('CB:ack,class:message', ({ attrs }: BinaryNode) => {
+      // Baileys repeats a message to a single device that couldn't read it, under
+      // the same id. An error for such a copy says nothing about the message.
+      if (attrs.error && jidDecode(attrs.from)?.device) return;
+      this.handleAnswer(h, attrs.id, attrs.error ? 'rejected' : 'accepted');
+    });
+    sock.ev.on('messages.update', (updates) => {
+      for (const { key, update } of updates) this.handleReceipt(h, key, update.status);
+    });
+
     sock.ev.on('messages.upsert', ({ messages }) => {
       for (const m of messages) {
+        // Baileys folds a receipt into the message when both wait in its buffer
+        // (event-buffer.js:527), and then sends no messages.update for it.
+        this.handleReceipt(h, m.key, m.status);
         const raw = m.key?.remoteJid;
         const ms = waTsToMs(m.messageTimestamp);
         if (!raw || !ms) continue;
@@ -588,6 +863,68 @@ class SessionManager {
         }
       }
     });
+  }
+
+  // The one place a real socket is made, so the test suite can hand in its own.
+  private createSocket(config: UserFacingSocketConfig): WASocket {
+    return makeWASocket(config);
+  }
+
+  private handleReceipt(
+    h: Handle,
+    key: WAMessageKey | null | undefined,
+    status: number | null | undefined,
+  ): void {
+    if (!key?.fromMe || !status) return;
+    // READ and PLAYED are above DELIVERY_ACK. We only keep that it arrived.
+    if (status >= WAMessageStatus.DELIVERY_ACK) this.handleAnswer(h, key.id, 'delivered');
+    // A receipt from one of the user's own devices.
+    else if (status === WAMessageStatus.SERVER_ACK) this.handleAnswer(h, key.id, 'accepted');
+  }
+
+  // Runs inside Baileys' event handlers, and for every message the user sends from
+  // any of their devices. So it never throws, drops ids that can't be ours before
+  // the database, and for the rest reads a row or two.
+  private handleAnswer(h: Handle, id: string | null | undefined, answer: Delivery): void {
+    if (!id?.startsWith(MESSAGE_ID_PREFIX)) return;
+    try {
+      recordDelivery(h.userId, id, answer);
+    } catch (err) {
+      logger.warn({ err, userId: h.userId, id, answer }, 'storing the delivery status failed');
+      const known = h.unstoredAnswers.get(id) ?? null;
+      if (isNews(known, answer) && h.unstoredAnswers.size < UNSTORED_ANSWERS_MAX) {
+        h.unstoredAnswers.set(id, answer);
+      }
+    }
+    // Whatever Baileys is still busy with, WhatsApp has spoken.
+    if (h.sending?.id === id) {
+      h.sending.settle(answer === 'rejected' ? WA_REJECTED_ERROR : null);
+    }
+  }
+
+  /** Try again to store the answers the database refused. */
+  storeAnswers(): void {
+    for (const h of this.handles.values()) {
+      const refused = [...h.unstoredAnswers];
+      h.unstoredAnswers.clear();
+      for (const [id, answer] of refused) this.handleAnswer(h, id, answer);
+    }
+  }
+
+  // Whether `chat` may be the one a message went to. Baileys sends the text to
+  // whoever asks for it, so it is refused to a chat we know to be someone else.
+  private async isChatWith(
+    h: Handle,
+    chat: string | null | undefined,
+    recipientJid: string,
+  ): Promise<boolean> {
+    let jid = jidNormalizedUser(chat ?? '');
+    if (isLidUser(jid)) {
+      // Only reads what is stored. No answer means we can't tell.
+      const known = await h.sock?.signalRepository.lidMapping.getPNForLID(jid);
+      jid = known ? jidNormalizedUser(known) : '';
+    }
+    return !jid || jid === recipientJid;
   }
 
   private handleChatRecency(h: Handle, cs: ReadonlyArray<ChatLike>): void {
@@ -979,22 +1316,113 @@ class SessionManager {
     return n;
   }
 
+  isConnected(userId: string): boolean {
+    return this.usableSock(this.handles.get(userId)) !== null;
+  }
+
+  /** Users whose messages can go out right now. */
+  connectedUsers(): string[] {
+    return [...this.handles.values()].filter((h) => this.usableSock(h)).map((h) => h.userId);
+  }
+
+  // The socket, if something can be sent on it. A connection that is closing still
+  // counts as connected for a while: on a dead link Baileys takes up to 30s to say
+  // so. During a disconnect or a shutdown nothing new may go out either.
+  private usableSock(h: Handle | undefined): WASocket | null {
+    if (!h?.sock || h.status !== 'connected' || h.disconnectPromise || this.stopped) return null;
+    // `isOpen` is missing on the test suite's stand-in.
+    return h.sock.ws.isOpen === false ? null : h.sock;
+  }
+
+  liveConnection(userId: string): LiveConnection | null {
+    const h = this.handles.get(userId);
+    if (!h?.jid || !this.usableSock(h)) return null;
+    const heardAll = h.caughtUpAt
+      ? h.caughtUpAt + this.catchUpMs
+      : h.lastOpenAt + CATCH_UP_WITHOUT_WORD_MS;
+    return {
+      account: h.jid,
+      openedAt: new Date(h.lastOpenAt),
+      caughtUp: Date.now() >= heardAll,
+    };
+  }
+
+  // A callback rather than an import: the poller already imports this module.
+  onConnected(listener: (userId: string) => void): void {
+    this.connectedListener = listener;
+  }
+
+  /**
+   * Hand one message to WhatsApp. Always settles and never throws. One at a time
+   * per user, and every try at the same message under the same id.
+   */
   async sendText(
     userId: string,
     toJid: string,
     text: string,
-  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    messageId: string,
+  ): Promise<SendResult> {
     const h = this.handles.get(userId);
-    if (!h?.sock || h.status !== 'connected') {
-      return { ok: false, error: 'wa_not_connected' };
-    }
+    const sock = this.usableSock(h);
+    if (!h || !sock) return { error: WA_NOT_CONNECTED };
+
+    let timer: NodeJS.Timeout | undefined;
+    const settled = new Promise<string | null>((resolve) => {
+      h.sending = { id: messageId, settle: resolve };
+      timer = setTimeout(() => resolve(SEND_TIMEOUT), this.sendTimeoutMs);
+    });
+    let error: string | null;
     try {
-      await h.sock.sendMessage(toJid, { text });
-      return { ok: true };
+      // The loser of the race is left to settle on its own. Its rejection counts
+      // as handled, so it can't reach main.ts's fatal handler.
+      error = await Promise.race([this.send(sock, toJid, text, messageId), settled]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, error: msg };
+      error = toMessage(err);
+    } finally {
+      clearTimeout(timer);
+      h.sending = null;
     }
+
+    if (error === SEND_TIMEOUT) this.closeStuck(h, sock);
+    else if (error === null) h.stuckSends = 0;
+    return { error };
+  }
+
+  // Baileys leaves out every device it can't encrypt for and reports the message as
+  // sent, even when that was the recipient's phone, or all they have. WhatsApp
+  // accepts it as usual, so nobody would ever hear of it. Hence the look at the
+  // phone first. The send then uses the same device list and keys, both cached.
+  private async send(sock: WASocket, jid: string, text: string, id: string): Promise<string | null> {
+    const devices = await sock.getUSyncDevices([jid], true, false);
+    const phone = devices.find(({ device }) => !device);
+    if (!phone) return NO_RECIPIENT_ERROR;
+    try {
+      await sock.assertSessions([phone.jid]);
+    } catch (err) {
+      // The number WhatsApp answered with. In the 400s it is about this phone, and
+      // 429 is about us.
+      const code = Number((err as Partial<Boom>).data);
+      if (code >= 400 && code < 500 && code !== 429) return NO_RECIPIENT_ERROR;
+      throw err;
+    }
+    if (!(await sock.signalRepository.validateSession(phone.jid)).exists) return NO_RECIPIENT_ERROR;
+    await sock.sendMessage(jid, { text }, { messageId: id });
+    return null;
+  }
+
+  // Closing the socket is what makes giving up mean something. The old attempt
+  // can't reach WhatsApp through a closed socket, however late it wakes up. And
+  // when WhatsApp stops answering, a new connection is what helps.
+  //
+  // The rest is up to the close handler, like for any other drop. That keeps the
+  // real reason if the socket was closing already, and `stuckSends` keeps a user
+  // whose sends always get stuck from reconnecting every minute.
+  private closeStuck(h: Handle, sock: WASocket): void {
+    h.stuckSends += 1;
+    logger.warn({ userId: h.userId, inARow: h.stuckSends }, 'wa send stuck, closing the connection');
+    sock.end(new Error('A message got stuck')).catch((err: unknown) => {
+      logger.warn({ err, userId: h.userId }, 'wa closing a stuck connection failed');
+    });
   }
 
   async verifyOnWhatsapp(
@@ -1115,7 +1543,8 @@ class SessionManager {
       return;
     }
 
-    if (u.qr) {
+    // A connection being linked with a code gets QR codes as well. Nobody sees them.
+    if (u.qr && !h.pairing) {
       h.latestQr = u.qr;
       this.trySetStatus(h, 'qr_pending', { error: null });
       h.events.emit('event', {
@@ -1124,9 +1553,12 @@ class SessionManager {
       } satisfies SessionEvent);
     }
 
+    if (u.receivedPendingNotifications) h.caughtUpAt = Date.now();
+
     if (u.connection === 'open') {
       const now = Date.now();
-      h.reconnectAttempts = 0;
+      // Opening proves little when every send since has got stuck.
+      h.reconnectAttempts = h.stuckSends;
       // The 515 budget only refills once a connection has actually held.
       // Refilling on every 'open' is what let an open→515-close flap reconnect
       // at the immediate delay indefinitely: each open handed back the full
@@ -1139,8 +1571,9 @@ class SessionManager {
       h.lastOpenAt = now;
       // Backoff only, not the down clock: whether this session is still "down"
       // depends on how long this connection lasts, which reconcile() decides.
-      this.resetReconcileBackoff(h);
+      if (h.stuckSends === 0) this.resetReconcileBackoff(h);
       h.latestQr = null;
+      this.endPairing(h);
       const rawJid = sock.user?.id ?? null;
       const jid = rawJid ? normalizeOwnJid(rawJid) : null;
       this.trySetStatus(h, 'connected', {
@@ -1148,6 +1581,7 @@ class SessionManager {
         error: null,
         lastConnectedAt: new Date(),
       });
+      this.connectedListener?.(h.userId);
     }
 
     if (u.connection === 'close') {
@@ -1156,6 +1590,7 @@ class SessionManager {
         err && 'output' in err ? (err as Boom).output?.statusCode : undefined;
       const message = err?.message ?? null;
       h.sock = null;
+      h.sending?.settle(CONNECTION_LOST);
 
       // A drop used to log nothing at all, which is why the production incident
       // could not be reconstructed after the fact: no statusCode, no timing, no
@@ -1173,11 +1608,22 @@ class SessionManager {
         'wa connection closed',
       );
 
+      const { pairing } = h;
+      this.endPairing(h, h.intentionalClose ? STOPPED : undefined);
+
       if (h.intentionalClose) return;
 
-      // The retry below then looks the version up again instead of being refused
-      // with the same one forever.
+      // The next connect, whoever makes it, then looks the version up again instead
+      // of being refused with the same one forever.
       if (statusCode === WA_VERSION_REJECTED) waVersion.reject(version);
+
+      // An attempt with a code ends with its connection. Trying again by itself
+      // would ask WhatsApp for one code after another with nobody there to use
+      // them. It also never had anything stored, so there is nothing to revoke.
+      if (pairing && !pairing.linked) {
+        this.trySetStatus(h, 'disconnected', { error: pairing.whyClosed() });
+        return;
+      }
 
       if (isRevoked(err)) {
         h.abandonedSocks.add(sock);
@@ -1186,7 +1632,7 @@ class SessionManager {
         // again and ends up back here.
         void this.settleCredSaves(h).then(() => {
           if (h.status !== 'logged_out' || h.sock || h.openPromise) return;
-          return this.wipeAuthState(h.authStatePath);
+          return this.trackSave(h, this.wipeAuthState(h.authStatePath));
         });
         h.avatarCache.clear();
         h.latestQr = null;
@@ -1345,10 +1791,14 @@ class SessionManager {
       if (h.sock) {
         const sock = h.sock;
         try {
-          if (opts.logout) {
+          // Not while waiting for a code to be used: Baileys would ask WhatsApp to
+          // unlink the number itself, which is the phone.
+          if (opts.logout && !(h.pairing && !h.pairing.linked)) {
             await sock.logout();
             // It resolves before the socket is closed, so later events still come.
+            // They are ignored from here on, the close included.
             h.abandonedSocks.add(sock);
+            h.sending?.settle(CONNECTION_LOST);
           } else {
             await sock.end(undefined);
           }
@@ -1358,6 +1808,7 @@ class SessionManager {
           // open yet. Left running, that socket would connect later, mark the
           // session 'connected' again and write its credentials back.
           h.abandonedSocks.add(sock);
+          h.sending?.settle(CONNECTION_LOST);
           try {
             await sock.end(undefined);
           } catch (endErr) {
@@ -1366,6 +1817,8 @@ class SessionManager {
         }
         h.sock = null;
       }
+      h.latestQr = null;
+      this.endPairing(h, STOPPED);
 
       await this.settleCredSaves(h);
 
@@ -1447,6 +1900,11 @@ class SessionManager {
     // costs nothing per tick; /api/health surfaces it as wa.lastCheckAt.
     this.lastReconcileAt = Date.now();
     try {
+      if (this.lastReconcileAt - this.lidCachesDroppedAt >= LID_CACHE_MS) {
+        this.lidCachesDroppedAt = this.lastReconcileAt;
+        // Despite its name this only empties the cache.
+        for (const { sock } of this.handles.values()) sock?.signalRepository.lidMapping.close();
+      }
       for (const row of listRestorable()) {
         if (this.supervisorStopped) break;
         const h = this.ensureHandle(row.userId);
@@ -1599,7 +2057,7 @@ class SessionManager {
       // number next to a message saying there are no credentials.
       this.trySetStatus(h, 'disconnected', {
         jid: null,
-        error: 'Stored WhatsApp credentials are missing. Press Connect to pair again.',
+        error: 'The WhatsApp link saved for this account is gone. Link your number again.',
       });
       return false;
     }
@@ -1665,6 +2123,17 @@ class SessionManager {
     }
   }
 
+  private trackSave<T>(h: Handle, save: Promise<T>): Promise<T> {
+    const done: Promise<void> = save
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => h.credSaves.delete(done));
+    h.credSaves.add(done);
+    return save;
+  }
+
   // Closing a socket can trigger one more save, hence the loop. A write that
   // never returns blocks a disconnect, but not an exit: main.ts bounds that.
   private async settleCredSaves(h: Handle): Promise<void> {
@@ -1727,7 +2196,12 @@ class SessionManager {
   // alongside an armed reconnect timer.
   private isBusy(h: Handle): boolean {
     return Boolean(
-      h.connectPromise || h.openPromise || h.disconnectPromise || h.reconnectTimer,
+      h.connectPromise ||
+        h.openPromise ||
+        h.disconnectPromise ||
+        h.reconnectTimer ||
+        h.codeRequest ||
+        h.pairing,
     );
   }
 

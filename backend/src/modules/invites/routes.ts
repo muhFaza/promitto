@@ -23,7 +23,7 @@ export const invitesRouter: Router = Router();
 invitesRouter.get('/:token', (req, res, next) => {
   try {
     if (!inviteLookupIpBucket.take(req.ip ?? 'unknown')) {
-      throw errors.tooManyRequests('Too many attempts. Try again shortly.');
+      throw errors.tooManyRequests('Too many tries. Wait a minute, then try again.');
     }
     const invite = findValidInvite(req.params.token);
     // One 404 for missing, expired, already-consumed and disabled-user alike —
@@ -36,7 +36,7 @@ invitesRouter.get('/:token', (req, res, next) => {
 });
 
 const ConsumeBody = z.object({
-  password: z.string().min(12, 'Password must be at least 12 characters').max(1024),
+  password: z.string().min(12, 'Use at least 12 characters.').max(1024),
 });
 
 invitesRouter.post('/:token', async (req, res, next) => {
@@ -51,7 +51,7 @@ invitesRouter.post('/:token', async (req, res, next) => {
       throw errors.badRequest('Content-Type must be application/json');
     }
     if (!inviteConsumeIpBucket.take(req.ip ?? 'unknown')) {
-      throw errors.tooManyRequests('Too many attempts. Try again shortly.');
+      throw errors.tooManyRequests('Too many tries. Wait a minute, then try again.');
     }
     const body = ConsumeBody.parse(req.body);
 

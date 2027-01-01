@@ -1,6 +1,6 @@
 {
   "name": "promitto-frontend",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Promitto frontend \u2014 Vite + React + TS + Tailwind",
@@ -10,7 +10,7 @@
     "preview": "vite preview --port 4173 --host 0.0.0.0",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "verify": "tsx scripts/test-dates.ts"
+    "verify": "tsx scripts/test-dates.ts && tsx scripts/test-recurrence.ts && tsx scripts/test-when-phone-id.ts && tsx scripts/test-stores.ts && tsx scripts/test-compose.ts && tsx scripts/test-edit.ts && tsx scripts/test-words.ts && tsx scripts/test-pages.ts && tsx scripts/test-connection.ts && tsx scripts/test-sw.ts && tsx scripts/test-link-code.ts"
   },
   "dependencies": {
     "luxon": "^3.5.0",

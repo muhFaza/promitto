@@ -40,7 +40,7 @@ settingsRouter.post('/password', requirePasswordVerifyBudget, async (req, res, n
     if (!user || !session) throw errors.unauthorized();
 
     const ok = await verifyPassword(user.passwordHash, body.currentPassword);
-    if (!ok) throw errors.unauthorized('Current password is incorrect');
+    if (!ok) throw errors.unauthorized('The current password is wrong.');
 
     await setPassword(user.id, body.newPassword);
     deleteAllSessionsForUser(user.id, session.id);
@@ -59,7 +59,7 @@ settingsRouter.post('/timezone', requirePasswordRotated, (req, res, next) => {
   try {
     const body = ChangeTimezoneBody.parse(req.body);
     if (!isValidIanaTimezone(body.timezone)) {
-      throw errors.badRequest('Invalid IANA timezone');
+      throw errors.badRequest('We don’t know this timezone. Pick one from the list, for example Asia/Jakarta.');
     }
     if (!req.user) throw errors.unauthorized();
     setTimezone(req.user.id, body.timezone);
@@ -128,7 +128,7 @@ settingsRouter.post(
       if (!user) throw errors.unauthorized();
       const body = PurgeBody.parse(req.body);
       const ok = await verifyPassword(user.passwordHash, body.currentPassword);
-      if (!ok) throw errors.unauthorized('Current password is incorrect');
+      if (!ok) throw errors.unauthorized('The current password is wrong.');
 
       // retentionDays 0 == cutoff is now == delete everything already past.
       // dryRun is pinned false: RETENTION_DRY_RUN exists to make the periodic
@@ -159,7 +159,7 @@ settingsRouter.delete(
       const body = DeleteAccountBody.parse(req.body);
 
       const ok = await verifyPassword(user.passwordHash, body.currentPassword);
-      if (!ok) throw errors.unauthorized('Current password is incorrect');
+      if (!ok) throw errors.unauthorized('The current password is wrong.');
 
       // The last superuser leaving would lock everyone out of user management,
       // and there is no signup path to create a replacement. This is the cheap
@@ -169,7 +169,7 @@ settingsRouter.delete(
       // authoritative check almost never fires after the credentials are gone.
       if (user.role === 'superuser' && countSuperusers() <= 1) {
         throw errors.conflict(
-          'You are the only superuser. Promote another account before deleting this one.',
+          'You’re the only admin. Create another admin under Users first, then delete this account.',
         );
       }
 
@@ -204,8 +204,8 @@ settingsRouter.delete(
       const outcome = deleteSelf(user.id);
       if (outcome === 'last_superuser') {
         throw errors.conflict(
-          'You are the only superuser. Promote another account before deleting this one. ' +
-            'This device has been unlinked from WhatsApp; reconnect from the dashboard.',
+          'You’re the only admin. Create another admin under Users first, then delete this account. ' +
+            'Your WhatsApp was already unlinked. Link it again on the WhatsApp page.',
         );
       }
       logger.info({ userId: user.id, email: user.email, outcome }, 'account self-deleted');

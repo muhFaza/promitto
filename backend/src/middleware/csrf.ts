@@ -10,7 +10,7 @@ export function requireCsrf(req: Request, _res: Response, next: NextFunction): v
 
   const header = req.header('X-CSRF-Token');
   if (!verifyCsrfToken(req.session.id, header)) {
-    return next(errors.forbidden('Invalid CSRF token'));
+    return next(errors.forbidden('This page is out of date. Reload it and try again.'));
   }
   next();
 }

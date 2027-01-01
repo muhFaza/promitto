@@ -2,11 +2,13 @@ import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { sessions, users, type Session, type User } from '../../db/schema.js';
 import { ABSOLUTE_SESSION_MAX_MS, SESSION_DURATION_MS } from '../../config/constants.js';
+import { anonymizeIp } from '../../lib/ip.js';
 import { generateSessionId } from '../../lib/session-id.js';
 
 type CreateSessionInput = {
   userId: string;
   userAgent?: string | null;
+  /** The full address. Only its network is stored. */
   ip?: string | null;
 };
 
@@ -24,7 +26,9 @@ export function createSession(input: CreateSessionInput): Session {
       expiresAt,
       lastSeenAt: now,
       userAgent: input.userAgent ?? null,
-      ip: input.ip ?? null,
+      // Coarsened here rather than by the caller: every way of signing in ends up
+      // here, and the invite route used to store the full address.
+      ip: anonymizeIp(input.ip),
     })
     .returning()
     .all();

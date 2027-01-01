@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ApiError } from '../api/client';
 import * as contactsApi from '../api/contacts';
 import * as settingsApi from '../api/settings';
 import { Button } from '../components/ui/Button';
@@ -9,11 +8,11 @@ import { Input } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
 import { Select } from '../components/ui/Select';
 import { Spinner } from '../components/ui/Spinner';
+import { errorText } from '../lib/error-text';
 import { useAuthStore } from '../stores/auth';
 import { VersionPanel } from '../components/VersionPanel';
 import { useContactsStore } from '../stores/contacts';
 import { useUiStore } from '../stores/ui';
-import { useWaStore } from '../stores/wa';
 
 const RETENTION_OPTIONS = [7, 30, 60, 90, 180];
 
@@ -68,10 +67,10 @@ export function Settings() {
     try {
       const updated = await settingsApi.changeTimezone(tz);
       setUser(updated);
-      pushToast({ message: 'Timezone updated', level: 'success' });
+      pushToast({ message: 'Timezone saved', level: 'success' });
     } catch (err) {
       pushToast({
-        message: err instanceof ApiError ? err.message : 'Failed to update timezone',
+        message: errorText(err),
         level: 'error',
       });
     } finally {
@@ -86,11 +85,11 @@ export function Settings() {
     if (pwBusy) return;
     setPwError(null);
     if (newPw !== newPw2) {
-      setPwError('Passwords do not match');
+      setPwError('The two new passwords are not the same.');
       return;
     }
     if (newPw.length < 12) {
-      setPwError('New password must be at least 12 characters');
+      setPwError('Use at least 12 characters.');
       return;
     }
     setPwBusy(true);
@@ -101,11 +100,11 @@ export function Settings() {
       setNewPw2('');
       await fetchMe();
       pushToast({
-        message: 'Password changed. Other sessions revoked.',
+        message: 'Password changed. You are signed out on all other devices.',
         level: 'success',
       });
     } catch (err) {
-      setPwError(err instanceof ApiError ? err.message : 'Failed to change password');
+      setPwError(errorText(err));
     } finally {
       setPwBusy(false);
     }
@@ -116,10 +115,10 @@ export function Settings() {
     try {
       const updated = await settingsApi.setRetention(days);
       setUser(updated);
-      pushToast({ message: `History now kept for ${days} days`, level: 'success' });
+      pushToast({ message: `Messages are now kept for ${days} days`, level: 'success' });
     } catch (err) {
       pushToast({
-        message: err instanceof ApiError ? err.message : 'Failed to update retention',
+        message: errorText(err),
         level: 'error',
       });
     } finally {
@@ -133,12 +132,12 @@ export function Settings() {
       const updated = await settingsApi.setContactSync(enabled);
       setUser(updated);
       pushToast({
-        message: enabled ? 'Contact sync on' : 'Contact sync off',
+        message: enabled ? 'Copying contacts is on' : 'Copying contacts is off',
         level: 'success',
       });
     } catch (err) {
       pushToast({
-        message: err instanceof ApiError ? err.message : 'Failed to update contact sync',
+        message: errorText(err),
         level: 'error',
       });
     } finally {
@@ -148,7 +147,9 @@ export function Settings() {
 
   async function handlePurgeContacts() {
     const ok = window.confirm(
-      'Delete every contact synced from WhatsApp? Manually added contacts are kept. While syncing is on, contacts start coming back as soon as WhatsApp sends them again.',
+      user?.contactSyncEnabled
+        ? 'Delete all contacts that came from WhatsApp? Contacts you added yourself stay. Copying is still on, so the deleted contacts will come back.'
+        : 'Delete all contacts that came from WhatsApp? Contacts you added yourself stay.',
     );
     if (!ok) return;
     setContactsBusy(true);
@@ -156,12 +157,12 @@ export function Settings() {
       const r = await contactsApi.purgeSynced();
       await useContactsStore.getState().load();
       pushToast({
-        message: `Deleted ${r.deleted} synced contacts, cleared activity on ${r.cleared} more`,
+        message: `${r.deleted} ${r.deleted === 1 ? 'contact' : 'contacts'} deleted`,
         level: 'success',
       });
     } catch (err) {
       pushToast({
-        message: err instanceof ApiError ? err.message : 'Failed to delete synced contacts',
+        message: errorText(err),
         level: 'error',
       });
     } finally {
@@ -184,29 +185,21 @@ export function Settings() {
     setHistoryError(null);
     setHistoryBusy(true);
     try {
-      const r = await settingsApi.purgeData(historyPw);
+      await settingsApi.purgeData(historyPw);
       setHistoryPw('');
       setHistoryOpen(false);
       pushToast({
-        message: `Deleted ${r.sentMessages} history entries and ${r.scheduledMessages} finished schedules`,
+        message: 'Old messages deleted',
         level: 'success',
       });
     } catch (err) {
-      setHistoryError(
-        err instanceof ApiError ? err.message : 'Failed to delete message history',
-      );
+      setHistoryError(errorText(err));
     } finally {
       setHistoryBusy(false);
     }
   }
 
   function closeDelete() {
-    // Modal calls this on Escape and on a backdrop click with no busy guard of
-    // its own. Closing while the request is in flight unmounts the form and
-    // clears deleteError, so the response would have nowhere to be shown —
-    // including the 409 last-superuser case, where the WhatsApp pairing has
-    // already been destroyed server-side and the user must be told.
-    if (deleteBusy) return;
     setDeleteOpen(false);
     setDeletePw('');
     setDeleteConfirm('');
@@ -224,16 +217,11 @@ export function Settings() {
     try {
       await settingsApi.deleteAccount(deletePw);
       setDeleteOpen(false);
-      useWaStore.getState().reset();
-      useContactsStore.getState().reset();
-      setUser(null);
+      useAuthStore.getState().signedOut();
       navigate('/login', { replace: true });
     } catch (err) {
-      // A 409 here means "you are the last superuser" — the server's message
-      // says why, so surface it verbatim rather than a generic failure.
-      setDeleteError(
-        err instanceof ApiError ? err.message : 'Failed to delete account',
-      );
+      // The only admin can't leave. The server says so, and what to do.
+      setDeleteError(errorText(err));
     } finally {
       setDeleteBusy(false);
     }
@@ -243,8 +231,7 @@ export function Settings() {
     <>
       <main className="mx-auto max-w-2xl space-y-12 px-6 pb-24 pt-10">
         <header>
-          <div className="eyebrow">Profile · security</div>
-          <h1 className="mt-2 font-display text-4xl italic leading-none text-ink">
+          <h1 className="font-display text-4xl italic leading-none text-ink">
             Settings
           </h1>
         </header>
@@ -254,25 +241,18 @@ export function Settings() {
             className="border-l-2 border-accent-warm bg-amber-soft/30 px-4 py-3 text-[13px] text-ink"
             role="alert"
           >
-            <div className="eyebrow text-accent-warm">Action required</div>
-            <p className="mt-1">
-              Set a new password before you can continue. Temporary passwords are
-              single-use.
-            </p>
+            <p>First set a new password. Then you can use Promitto.</p>
           </div>
         )}
 
         <section className={`${mustChange ? 'opacity-40 ' : ''}border-y border-rule py-8`}>
-          <div className="eyebrow">Timezone</div>
-          <h2 className="mt-1 font-display text-2xl italic text-ink">
-            Where does "now" mean now.
-          </h2>
+          <h2 className="font-display text-2xl italic text-ink">Timezone</h2>
           <p className="mt-2 max-w-md text-[13px] text-ink-soft">
-            Schedules are interpreted in this timezone. Changing it only affects future
-            schedules — existing ones keep the zone they were created in.
+            The times you pick are in this timezone. If you change it, messages you already
+            scheduled stay at their old time.
           </p>
           <form className="mt-6 space-y-4" onSubmit={handleTz}>
-            <Field label="IANA timezone">
+            <Field label="Your timezone">
               <Input
                 type="text"
                 value={tz}
@@ -292,18 +272,15 @@ export function Settings() {
               type="submit"
               disabled={mustChange || tzBusy || !tz || tz === user?.timezone}
             >
-              {tzBusy ? <Spinner /> : 'Save timezone →'}
+              {tzBusy ? <Spinner /> : 'Save timezone'}
             </Button>
           </form>
         </section>
 
         <section className="border-b border-rule pb-8">
-          <div className="eyebrow">Password</div>
-          <h2 className="mt-1 font-display text-2xl italic text-ink">
-            Rotate the key.
-          </h2>
+          <h2 className="font-display text-2xl italic text-ink">Password</h2>
           <p className="mt-2 max-w-md text-[13px] text-ink-soft">
-            Changing your password revokes all other sessions immediately.
+            When you change your password, you are signed out on all other devices.
           </p>
           <form className="mt-6 space-y-4" onSubmit={handlePw}>
             <Field label="Current password">
@@ -325,7 +302,7 @@ export function Settings() {
                 autoComplete="new-password"
               />
             </Field>
-            <Field label="Confirm new password">
+            <Field label="New password again">
               <Input
                 type="password"
                 value={newPw2}
@@ -344,26 +321,23 @@ export function Settings() {
               </div>
             )}
             <Button type="submit" disabled={pwBusy}>
-              {pwBusy ? <Spinner /> : 'Change password →'}
+              {pwBusy ? <Spinner /> : 'Change password'}
             </Button>
           </form>
         </section>
 
         <section className={`${mustChange ? 'opacity-40 ' : ''}border-b border-rule pb-8`}>
-          <div className="eyebrow">Privacy &amp; data</div>
-          <h2 className="mt-1 font-display text-2xl italic text-ink">
-            What the server keeps.
-          </h2>
+          <h2 className="font-display text-2xl italic text-ink">Your data</h2>
           <p className="mt-2 max-w-md text-[13px] text-ink-soft">
             The{' '}
             <Link to="/privacy" className="underline underline-offset-2 hover:text-ink">
               privacy page
             </Link>{' '}
-            explains what is stored and who can read it.
+            says what Promitto stores and who can read it.
           </p>
 
           <div className="mt-6 space-y-3">
-            <Field label="Keep history for">
+            <Field label="Keep old messages for">
               <Select
                 value={String(user?.retentionDays ?? 180)}
                 disabled={mustChange || retentionBusy}
@@ -377,8 +351,9 @@ export function Settings() {
               </Select>
             </Field>
             <p className="max-w-md text-[13px] text-ink-soft">
-              Sent history and finished one-off schedules are deleted permanently after
-              this long. There is no unlimited option.
+              After this time Promitto deletes messages that were sent, failed or cancelled. You
+              can’t keep them longer than 180 days. Cancelled repeating messages stay until you
+              delete them.
             </p>
           </div>
 
@@ -394,11 +369,11 @@ export function Settings() {
             />
             <span>
               <span className="block text-[13px] font-medium text-ink">
-                Sync contacts from WhatsApp
+                Copy contacts from WhatsApp
               </span>
               <span className="mt-1 block text-[13px] text-ink-soft">
-                Sync contacts, pins and recent-chat activity from WhatsApp. Turning this
-                off stops new syncing; it does not delete what is already stored.
+                Promitto copies your contacts, your pinned chats, and when you last wrote with
+                someone. If you turn this off, it stops copying. What it already has stays.
               </span>
             </span>
           </label>
@@ -408,11 +383,9 @@ export function Settings() {
           <div className="space-y-6">
             <div>
               <p className="max-w-md text-[13px] text-ink-soft">
-                Delete every contact that came from WhatsApp, along with its pin and
-                last-interaction data. Contacts you typed in yourself are kept. While
-                syncing is on this is temporary: with a live connection, contacts start
-                coming back within seconds, and activity refills on the ones you kept. Turn
-                syncing off first if you want it to stick.
+                This deletes all contacts that came from WhatsApp, with your pins and last chat
+                times. Contacts you added yourself stay. Turn off copying first, or the contacts
+                come back.
               </p>
               <Button
                 variant="secondary"
@@ -420,14 +393,14 @@ export function Settings() {
                 disabled={mustChange || contactsBusy}
                 onClick={() => void handlePurgeContacts()}
               >
-                {contactsBusy ? <Spinner /> : 'Delete synced contacts'}
+                {contactsBusy ? <Spinner /> : 'Delete copied contacts'}
               </Button>
             </div>
 
             <div>
               <p className="max-w-md text-[13px] text-ink-soft">
-                Delete your sent-message history and every finished one-off schedule now,
-                without waiting for the retention period. This does not come back.
+                This deletes your sent, failed and cancelled messages now. You can’t undo it.
+                Messages that are still waiting stay. Cancelled repeating messages stay too.
               </p>
               {historyOpen ? (
                 <form className="mt-3 max-w-sm space-y-4" onSubmit={handlePurgeHistory}>
@@ -450,7 +423,7 @@ export function Settings() {
                   )}
                   <div className="flex gap-2">
                     <Button type="submit" variant="danger" disabled={historyBusy || !historyPw}>
-                      {historyBusy ? <Spinner /> : 'Delete history'}
+                      {historyBusy ? <Spinner /> : 'Delete old messages'}
                     </Button>
                     <Button variant="ghost" disabled={historyBusy} onClick={closeHistory}>
                       Cancel
@@ -464,7 +437,7 @@ export function Settings() {
                   disabled={mustChange}
                   onClick={() => setHistoryOpen(true)}
                 >
-                  Delete message history
+                  Delete old messages
                 </Button>
               )}
             </div>
@@ -472,25 +445,18 @@ export function Settings() {
         </section>
 
         <section className="border-b border-rule pb-8">
-          <div className="eyebrow">About this server</div>
-          <h2 className="mt-1 font-display text-2xl italic text-ink">
-            What you are running.
-          </h2>
+          <h2 className="font-display text-2xl italic text-ink">About Promitto</h2>
           <p className="mt-2 max-w-md text-[13px] text-ink-soft">
-            Promitto is open source. You can read every line this server runs, and host your
-            own copy if you would rather not trust this one.
+            Promitto is open source. Everyone can read its code and run their own copy.
           </p>
           <VersionPanel />
         </section>
 
         <section className={mustChange ? 'opacity-40' : undefined}>
-          <div className="eyebrow text-accent-warm">Danger zone</div>
-          <h2 className="mt-1 font-display text-2xl italic text-ink">
-            Leave nothing behind.
-          </h2>
+          <h2 className="font-display text-2xl italic text-ink">Delete your account</h2>
           <p className="mt-2 max-w-md text-[13px] text-ink-soft">
-            Deleting your account removes everything this server holds about you. There
-            are no backups, so nobody — including the admin — can bring it back.
+            This deletes everything Promitto has about you. There are no backups. Nobody can bring
+            it back, not even the admin.
           </p>
           <Button
             variant="danger"
@@ -503,25 +469,23 @@ export function Settings() {
         </section>
       </main>
 
-      <Modal open={deleteOpen} onClose={closeDelete} title="Delete your account">
+      <Modal open={deleteOpen} onClose={closeDelete} busy={deleteBusy} title="Delete your account">
         <p className="text-[13px] leading-relaxed text-ink-soft">
-          This permanently destroys, with no way to undo it:
+          This deletes all of this. You can’t undo it.
         </p>
         <ul className="mt-3 space-y-1.5 border-l-2 border-accent-warm pl-4 text-[13px] text-ink">
-          <li>your account and login</li>
-          <li>every contact, synced and manual</li>
-          <li>every schedule, upcoming and recurring</li>
-          <li>your whole sent-message history</li>
-          <li>your WhatsApp pairing, and a request to WhatsApp to unlink the device</li>
+          <li>your account</li>
+          <li>all your contacts</li>
+          <li>all messages that are waiting or repeating</li>
+          <li>all messages you sent</li>
+          <li>your WhatsApp link</li>
         </ul>
         <p className="mt-3 text-[13px] leading-relaxed text-ink-soft">
-          The unlink request only reaches WhatsApp if the session is still connected, and it
-          is never allowed to block the deletion — so check Linked devices on your phone
-          afterwards and remove it there if it is still listed.
+          Afterwards, open WhatsApp on your phone and look under Linked devices. Promitto may be
+          called Chrome (Mac OS) there. If it is still in the list, remove it. Promitto can only do
+          that itself while WhatsApp is connected.
         </p>
-        <p className="mt-3 text-[13px] leading-relaxed text-ink-soft">
-          There are no backups of any of it. Once this finishes, it is gone.
-        </p>
+        <p className="mt-3 text-[13px] leading-relaxed text-ink-soft">There are no backups.</p>
         <form className="mt-6 space-y-4" onSubmit={handleDeleteAccount}>
           <Field label="Current password">
             <Input
@@ -558,7 +522,7 @@ export function Settings() {
               variant="danger"
               disabled={deleteBusy || deleteConfirm !== 'DELETE' || !deletePw}
             >
-              {deleteBusy ? <Spinner /> : 'Delete everything'}
+              {deleteBusy ? <Spinner /> : 'Delete my account'}
             </Button>
             <Button variant="ghost" disabled={deleteBusy} onClick={closeDelete}>
               Cancel

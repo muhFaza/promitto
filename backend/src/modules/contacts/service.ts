@@ -1,42 +1,47 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, count, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 import { db, sqlite } from '../../db/client.js';
 import { contacts, scheduledMessages, type Contact } from '../../db/schema.js';
+import { contains, phoneDigits } from '../../lib/search.js';
 
-export type ListInput = { userId: string; search?: string; limit?: number };
+export type ListInput = {
+  userId: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+};
 
-export function list({ userId, search, limit = 50 }: ListInput): Contact[] {
+export function list({
+  userId,
+  search,
+  limit = 50,
+  offset = 0,
+}: ListInput): { rows: Contact[]; total: number } {
   const cappedLimit = Math.min(Math.max(1, limit), 200);
   const trimmed = search?.trim();
+  const digits = trimmed ? phoneDigits(trimmed) : null;
 
-  if (trimmed) {
-    const escaped = trimmed.replace(/[%_\\]/g, (ch) => `\\${ch}`);
-    const pattern = `%${escaped}%`;
-    return db
-      .select()
-      .from(contacts)
-      .where(
-        and(
-          eq(contacts.userId, userId),
-          or(
-            like(contacts.displayName, pattern),
-            like(contacts.phone, pattern),
-            like(contacts.jid, pattern),
-          ),
-        ),
-      )
-      .orderBy(asc(contacts.displayName))
-      .limit(cappedLimit)
-      .all();
-  }
+  const where = and(
+    eq(contacts.userId, userId),
+    trimmed
+      ? or(
+          contains(contacts.displayName, trimmed),
+          contains(contacts.phone, digits ?? trimmed),
+        )
+      : undefined,
+  );
 
-  return db
+  const rows = db
     .select()
     .from(contacts)
-    .where(eq(contacts.userId, userId))
-    .orderBy(asc(contacts.displayName))
+    .where(where)
+    // The id settles equal names, so no row repeats or goes missing across pages.
+    .orderBy(sql`${contacts.displayName} collate nocase`, asc(contacts.id))
     .limit(cappedLimit)
+    .offset(offset)
     .all();
+  const total = db.select({ n: count() }).from(contacts).where(where).get()?.n ?? 0;
+  return { rows, total };
 }
 
 // Quick-pick ordering: chats the user pinned *in WhatsApp* first (newest pin

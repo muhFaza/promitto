@@ -2,7 +2,7 @@
 
 *I send forth, I promise.*
 
-A self-hosted WhatsApp message scheduler. Pair your number via QR, build a local contact list, and schedule one-time or recurring text messages. The compose form offers a **Recent contacts** quick-pick, ranked by live WhatsApp interaction recency with your own scheduling history as a fallback, and mirroring WhatsApp's pinned chats at the top.
+A self-hosted WhatsApp message scheduler. Link your number with a QR code or a code you type on your phone, build a local contact list, and schedule one-time or recurring text messages. The compose form offers a **Recent contacts** quick-pick, ranked by live WhatsApp interaction recency with your own scheduling history as a fallback, and mirroring WhatsApp's pinned chats at the top.
 
 Not a SaaS. No public signup. Accounts are provisioned by a superuser. Designed for the operator plus a handful of trusted users on a single VPS.
 

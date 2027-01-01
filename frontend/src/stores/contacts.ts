@@ -27,6 +27,10 @@ function moreLikely(returned: number, limit: number): boolean {
   return returned === limit && limit < RECENT_MAX;
 }
 
+// Bumped by reset(), so a request from before it can't write the previous user's
+// contacts into the next session.
+let session = 0;
+
 // Shared so a fresh send from compose reorders the Dashboard quick-pick
 // without a manual refetch there.
 export const useContactsStore = create<ContactsState>()((set, get) => ({
@@ -38,8 +42,10 @@ export const useContactsStore = create<ContactsState>()((set, get) => ({
 
   async load() {
     const { limit } = get();
+    const mine = session;
     try {
       const r = await contactsApi.recent(limit);
+      if (mine !== session) return;
       set({
         recent: r.contacts,
         loaded: true,
@@ -48,7 +54,7 @@ export const useContactsStore = create<ContactsState>()((set, get) => ({
     } catch {
       // The quick-pick list is an accelerator, not a control — a failed fetch
       // hides it and leaves the picker to do the work. No toast.
-      set({ loaded: true });
+      if (mine === session) set({ loaded: true });
     }
   },
 
@@ -56,9 +62,11 @@ export const useContactsStore = create<ContactsState>()((set, get) => ({
     const { limit, loadingMore, hasMore } = get();
     if (loadingMore || !hasMore) return;
     const next = Math.min(limit + RECENT_PAGE, RECENT_MAX);
+    const mine = session;
     set({ loadingMore: true });
     try {
       const r = await contactsApi.recent(next);
+      if (mine !== session) return;
       set({
         recent: r.contacts,
         limit: next,
@@ -68,13 +76,14 @@ export const useContactsStore = create<ContactsState>()((set, get) => ({
     } catch {
       // Same accelerator logic: leave the rows already on screen alone and keep
       // `limit` where it was, so pressing again retries the same page.
-      set({ loadingMore: false });
+      if (mine === session) set({ loadingMore: false });
     }
   },
 
   // `loaded` latches, and logout is an SPA transition with no reload anywhere —
   // without this the next user in the same tab sees the previous one's contacts.
   reset() {
+    session += 1;
     set({
       recent: [],
       loaded: false,

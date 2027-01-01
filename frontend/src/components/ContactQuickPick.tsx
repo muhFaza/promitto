@@ -1,13 +1,9 @@
-import { useEffect, useState } from 'react';
-import { cn } from '../lib/cn';
+import { useState } from 'react';
 import type { Contact } from '../lib/types';
 import { useContactsStore } from '../stores/contacts';
 
 type Props = {
-  selectedJid: string | null;
-  // Null on a second tap of the selected row — aria-pressed advertises a
-  // toggle, so it has to actually toggle.
-  onSelect: (c: Contact | null) => void;
+  onSelect: (c: Contact) => void;
 };
 
 // First letter of the first two words. One-word names get one letter, and a
@@ -17,7 +13,8 @@ type Props = {
 // surrogate pair.
 function initials(displayName: string): string {
   const trimmed = displayName.trim();
-  if (!trimmed) return '';
+  // A number says nothing in one character.
+  if (!trimmed || trimmed.startsWith('+')) return '';
   return trimmed
     .split(/\s+/)
     .slice(0, 2)
@@ -54,7 +51,7 @@ function ContactAvatar({ contact }: { contact: Contact }) {
     <span className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-rule bg-paper-deep">
       <span
         aria-hidden="true"
-        className="text-[11px] font-medium tracking-wide text-ink-soft"
+        className="text-[12px] font-medium tracking-wide text-ink-soft"
       >
         {initials(contact.displayName)}
       </span>
@@ -71,64 +68,49 @@ function ContactAvatar({ contact }: { contact: Contact }) {
   );
 }
 
-export function ContactQuickPick({ selectedJid, onSelect }: Props) {
+export function ContactQuickPick({ onSelect }: Props) {
   const recent = useContactsStore((s) => s.recent);
-  const loaded = useContactsStore((s) => s.loaded);
-  const load = useContactsStore((s) => s.load);
   const hasMore = useContactsStore((s) => s.hasMore);
   const loadingMore = useContactsStore((s) => s.loadingMore);
   const showMore = useContactsStore((s) => s.showMore);
 
-  useEffect(() => {
-    if (!loaded) void load();
-  }, [loaded, load]);
-
-  // A user with no interaction history sees the plain form.
+  // The home screen loads the list before this is shown. A user with no interaction history sees the plain form.
   if (recent.length === 0) return null;
 
   return (
     <div>
-      <div className="eyebrow mb-2">Recent contacts</div>
+      <div className="mb-2 text-[13px] text-ink-muted">Or pick someone recent</div>
       <ul
         className="grid grid-cols-1 border-t border-rule sm:grid-cols-2 sm:gap-x-8"
         aria-label="Recent contacts"
       >
-        {recent.map((c) => {
-          const selected = selectedJid === c.jid;
-          return (
-            <li key={c.id} className="border-b border-rule/60">
-              <button
-                type="button"
-                onClick={() => onSelect(selected ? null : c)}
-                aria-pressed={selected}
-                className={cn(
-                  // The transparent left border is the padding compensation:
-                  // selecting swaps its colour, it never changes the box.
-                  'flex w-full items-center gap-3 rounded-sm border-l-2 px-3 py-2.5 text-left transition-colors hover:bg-paper-deep',
-                  selected
-                    ? 'border-accent bg-paper-deep'
-                    : 'border-transparent',
-                )}
-              >
-                <ContactAvatar contact={c} />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium text-ink">
-                    {c.waPinnedAt !== null && (
-                      <>
-                        <PinIcon className="mr-1.5 inline-block h-3 w-3 -rotate-45 align-[-0.1em] text-ink-muted" />
-                        <span className="sr-only">Pinned on WhatsApp:</span>
-                      </>
-                    )}
-                    {c.displayName}
-                  </span>
-                  <span className="block truncate font-mono text-[11px] text-ink-muted">
+        {recent.map((c) => (
+          <li key={c.id} className="border-b border-rule/60">
+            <button
+              type="button"
+              onClick={() => onSelect(c)}
+              className="flex min-h-[44px] w-full items-center gap-3 rounded-sm px-1 py-2 text-left transition-colors hover:bg-paper-deep"
+            >
+              <ContactAvatar contact={c} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium text-ink">
+                  {c.waPinnedAt !== null && (
+                    <>
+                      <PinIcon className="mr-1.5 inline-block h-3 w-3 -rotate-45 align-[-0.1em] text-ink-muted" />
+                      <span className="sr-only">Pinned on WhatsApp:</span>
+                    </>
+                  )}
+                  {c.displayName}
+                </span>
+                {c.displayName !== c.phone && (
+                  <span className="block truncate font-mono text-[12px] text-ink-muted">
                     {c.phone}
                   </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
+                )}
+              </span>
+            </button>
+          </li>
+        ))}
       </ul>
       {/* Below the list, continuing the hairline rhythm — the rows above just
           keep growing down the page. */}
@@ -137,7 +119,7 @@ export function ContactQuickPick({ selectedJid, onSelect }: Props) {
           type="button"
           onClick={() => void showMore()}
           disabled={loadingMore}
-          className="eyebrow w-full border-b border-rule/60 py-2 text-center transition-colors hover:text-ink disabled:hover:text-ink-muted"
+          className="min-h-[44px] w-full border-b border-rule/60 text-center text-[13px] text-ink-soft transition-colors hover:text-ink disabled:text-ink-muted"
         >
           {loadingMore ? 'Loading…' : 'Show more ↓'}
         </button>

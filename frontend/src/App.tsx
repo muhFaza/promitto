@@ -1,8 +1,11 @@
-import { lazy } from 'react';
+import { lazy, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
+import { PageSpinner } from './components/PageSpinner';
 import { RequireAuth } from './components/RequireAuth';
+import { SessionCheck } from './components/SessionCheck';
 import { ToastContainer } from './components/ui/ToastContainer';
+import { loadPage } from './lib/load-page';
 import { Admin } from './pages/Admin';
 import { Contacts } from './pages/Contacts';
 import { Dashboard } from './pages/Dashboard';
@@ -16,9 +19,27 @@ import { Settings } from './pages/Settings';
 // first paint for everyone, /login included. Deliberately the only split route:
 // splitting the other six measured at 3.5 kB gzip, not worth six more chunks to
 // wait on mid-navigation.
-const WhatsApp = lazy(() =>
-  import('./pages/WhatsApp').then((m) => ({ default: m.WhatsApp })),
-);
+const loadWhatsApp = () =>
+  lazy(() =>
+    loadPage(() => import('./pages/WhatsApp')).then(
+      (m) => ({ default: m.WhatsApp }),
+      (err: unknown) => {
+        // React would remember the failure for good. The next visit tries again.
+        whatsApp = loadWhatsApp();
+        throw err;
+      },
+    ),
+  );
+let whatsApp = loadWhatsApp();
+
+function WhatsApp() {
+  const [Page] = useState(() => whatsApp);
+  return (
+    <PageSpinner>
+      <Page />
+    </PageSpinner>
+  );
+}
 
 export function App() {
   return (
@@ -30,9 +51,11 @@ export function App() {
         <Route path="/privacy" element={<Privacy />} />
         <Route
           element={
-            <RequireAuth>
-              <AppLayout />
-            </RequireAuth>
+            <SessionCheck>
+              <RequireAuth>
+                <AppLayout />
+              </RequireAuth>
+            </SessionCheck>
           }
         >
           <Route path="/app" element={<Dashboard />} />
